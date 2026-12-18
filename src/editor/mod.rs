@@ -1,14 +1,16 @@
 mod canvas_widget;
+mod theme;
 mod views;
 
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use egui::{Color32, ColorImage, CornerRadius, Frame, RichText, Stroke, TextureHandle, Vec2, Visuals};
+use egui::{ColorImage, CornerRadius, Frame, RichText, Stroke, TextureHandle, Vec2};
 
+use crate::editor::theme::{Palette, apply_fluent_style, configure_fonts, sidebar_nav_item};
 use crate::editor::views::{
-    EditorTab, EditorUiState, accent_color, accent_text_color, render_activation_tab,
-    render_appearance_tab, render_layouts_tab, render_profiles_tab, render_rules_tab,
+    EditorTab, EditorUiState, render_appearance_tab, render_auto_snap_tab, render_layouts_tab,
+    render_shortcuts_tab,
 };
 use crate::model::config::{
     ThemePreference, ZoneFlowConfig, default_config_path, load_config, save_config,
@@ -26,7 +28,6 @@ use crate::platform::window_ops::list_eligible_windows;
 const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../assets/zoneflow-64.png");
 
 pub fn run_editor() -> Result<(), String> {
-    // Enforce single Editor window: if already open, focus it cleanly instead of spawning duplicates
     let _editor_lock = match SingleInstanceGuard::try_acquire_editor()? {
         Some(g) => g,
         None => {
@@ -54,8 +55,8 @@ pub fn run_editor() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("ZoneFlow — Layout Editor & Settings")
             .with_icon(window_icon)
-            .with_inner_size([1080.0, 760.0])
-            .with_min_inner_size([840.0, 560.0]),
+            .with_inner_size([1080.0, 740.0])
+            .with_min_inner_size([860.0, 580.0]),
         ..Default::default()
     };
 
@@ -63,6 +64,7 @@ pub fn run_editor() -> Result<(), String> {
         "ZoneFlow",
         options,
         Box::new(move |cc| {
+            configure_fonts(&cc.egui_ctx);
             let color_img =
                 ColorImage::from_rgba_unmultiplied([logo_w as usize, logo_h as usize], &logo_rgba);
             let logo_tex = cc.egui_ctx.load_texture(
@@ -77,7 +79,8 @@ pub fn run_editor() -> Result<(), String> {
                 running_windows,
                 logo_tex,
             );
-            apply_theme(&cc.egui_ctx, &app.config);
+            let palette = Palette::from_config(&app.config, resolve_dark(&app.config));
+            apply_fluent_style(&cc.egui_ctx, palette);
             Ok(Box::new(app))
         }),
     )
@@ -91,6 +94,7 @@ struct ZoneFlowEditorApp {
     ui_state: EditorUiState,
     logo_texture: TextureHandle,
     last_dark: bool,
+    last_accent_hex: String,
 }
 
 impl ZoneFlowEditorApp {
@@ -103,6 +107,7 @@ impl ZoneFlowEditorApp {
     ) -> Self {
         let ui_state = EditorUiState::new(&config, &monitors, running_windows);
         let last_dark = resolve_dark(&config);
+        let last_accent_hex = config.appearance.highlight_hex.clone();
         Self {
             config_path,
             config,
@@ -110,6 +115,7 @@ impl ZoneFlowEditorApp {
             ui_state,
             logo_texture,
             last_dark,
+            last_accent_hex,
         }
     }
 
@@ -118,7 +124,7 @@ impl ZoneFlowEditorApp {
             Ok(()) => {
                 let synced = signal_named_event(EVENT_CONFIG_RELOAD);
                 self.ui_state.status_banner = if synced {
-                    "Saved & live-synced with ZoneFlow engine".into()
+                    "Saved & synced live".into()
                 } else {
                     "Saved to disk".into()
                 };
@@ -135,99 +141,135 @@ impl eframe::App for ZoneFlowEditorApp {
         self.ui_state.poll_update_worker();
 
         let dark = resolve_dark(&self.config);
-        if dark != self.last_dark {
-            apply_theme(ctx, &self.config);
+        let palette = Palette::from_config(&self.config, dark);
+        if dark != self.last_dark || self.config.appearance.highlight_hex != self.last_accent_hex {
+            apply_fluent_style(ctx, palette);
             self.last_dark = dark;
+            self.last_accent_hex = self.config.appearance.highlight_hex.clone();
         }
 
-        let accent = accent_color(&self.config);
-        let sidebar_bg = if dark {
-            Color32::from_rgb(13, 18, 28)
-        } else {
-            Color32::from_rgb(238, 242, 249)
-        };
-        let panel_bg = if dark {
-            Color32::from_rgb(16, 22, 34)
-        } else {
-            Color32::from_rgb(245, 247, 251)
-        };
-
-        egui::SidePanel::left("zoneflow_sidebar")
-            .exact_width(214.0)
+        // Clean airy navigation sidebar
+        egui::SidePanel::left("zoneflow_sidebar_v2")
+            .exact_width(226.0)
             .resizable(false)
-            .frame(Frame::NONE.fill(sidebar_bg).inner_margin(14.0))
+            .frame(
+                Frame::NONE
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(egui::Margin::same(16)),
+            )
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::Image::new(&self.logo_texture)
-                            .fit_to_exact_size(Vec2::splat(30.0)),
+                            .fit_to_exact_size(Vec2::splat(32.0)),
                     );
+                    ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("ZoneFlow").strong().size(17.0));
                         ui.label(
-                            RichText::new(format!("v{CURRENT_VERSION} • Ultra-Light"))
-                                .small()
-                                .weak(),
+                            RichText::new("ZoneFlow")
+                                .size(17.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{CURRENT_VERSION}"))
+                                .size(11.5)
+                                .color(palette.text_muted),
                         );
                     });
                 });
 
-                ui.add_space(18.0);
+                ui.add_space(22.0);
 
+                ui.spacing_mut().item_spacing.y = 5.0;
                 for tab in EditorTab::ALL {
                     let active = self.ui_state.active_tab == tab;
-                    let fill = if active {
-                        accent.gamma_multiply(if dark { 0.22 } else { 0.16 })
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let text_color = if active {
-                        accent_text_color(&self.config, dark)
-                    } else if dark {
-                        Color32::from_rgb(206, 216, 232)
-                    } else {
-                        Color32::from_rgb(40, 52, 72)
-                    };
-                    let btn = egui::Button::new(RichText::new(tab.label()).color(text_color).size(13.5))
-                        .fill(fill)
-                        .stroke(if active {
-                            Stroke::new(1.0_f32, accent.gamma_multiply(0.55))
-                        } else {
-                            Stroke::NONE
-                        })
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(186.0, 34.0));
-                    if ui.add(btn).clicked() {
+                    if sidebar_nav_item(ui, tab.icon(), tab.label(), active, palette).clicked() {
                         self.ui_state.active_tab = tab;
-                        if tab == EditorTab::Rules {
+                        if tab == EditorTab::AutoSnap {
                             self.ui_state.running_windows =
                                 list_eligible_windows(&self.config.behavior.excluded_apps);
                         }
                     }
-                    ui.add_space(4.0);
                 }
 
+                // Bottom engine status pill + Refresh Displays button
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&self.ui_state.status_banner).small().weak());
-                    ui.add_space(6.0);
+                    ui.add_space(2.0);
                     if ui
                         .add(
-                            egui::Button::new("Refresh Monitors")
-                                .min_size(Vec2::new(186.0, 28.0)),
+                            egui::Button::new(
+                                RichText::new("Refresh Displays")
+                                    .size(12.5)
+                                    .color(palette.text_secondary),
+                            )
+                            .min_size(Vec2::new(ui.available_width(), 30.0)),
                         )
                         .clicked()
                     {
                         self.monitors = enumerate_monitors();
                         self.ui_state.status_banner =
-                            format!("Detected {} monitor(s)", self.monitors.len());
+                            format!("Detected {} display(s)", self.monitors.len());
                     }
+
+                    ui.add_space(8.0);
+
+                    // Clean compact status card pinned neatly above Refresh Displays
+                    Frame::NONE
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w, 36.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.horizontal(|ui| {
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let dot_col = if self.config.behavior.paused {
+                                            palette.warning
+                                        } else {
+                                            palette.success
+                                        };
+                                        ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
+                                        let state_txt = if self.config.behavior.paused {
+                                            "Snapping Paused"
+                                        } else {
+                                            "Engine Active"
+                                        };
+                                        ui.label(
+                                            RichText::new(state_txt)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(&self.ui_state.status_banner)
+                                            .size(11.0)
+                                            .color(palette.text_muted),
+                                    );
+                                },
+                            );
+                        });
                 });
             });
 
+        // Spacious main content area
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(panel_bg).inner_margin(18.0))
+            .frame(
+                Frame::NONE
+                    .fill(palette.bg_canvas)
+                    .inner_margin(egui::Margin::symmetric(26, 22)),
+            )
             .show(ctx, |ui| {
                 let mut dirty = false;
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -237,33 +279,27 @@ impl eframe::App for ZoneFlowEditorApp {
                             &mut self.config,
                             &self.monitors,
                             &mut self.ui_state,
-                            dark,
+                            palette,
                         ),
-                        EditorTab::Profiles => render_profiles_tab(
+                        EditorTab::AutoSnap => render_auto_snap_tab(
                             ui,
                             &mut self.config,
                             &self.monitors,
                             &mut self.ui_state,
-                            dark,
+                            palette,
                         ),
-                        EditorTab::Rules => render_rules_tab(
-                            ui,
-                            &mut self.config,
-                            &self.monitors,
-                            &mut self.ui_state,
-                            dark,
-                        ),
-                        EditorTab::Activation => {
-                            render_activation_tab(ui, &mut self.config, &mut self.ui_state, dark)
+                        EditorTab::Shortcuts => {
+                            render_shortcuts_tab(ui, &mut self.config, &mut self.ui_state, palette)
                         }
                         EditorTab::Appearance => {
-                            render_appearance_tab(ui, &mut self.config, &mut self.ui_state, dark)
+                            render_appearance_tab(ui, &mut self.config, &mut self.ui_state, palette)
                         }
                     };
                 });
 
                 if dirty {
-                    apply_theme(ctx, &self.config);
+                    let fresh_p = Palette::from_config(&self.config, resolve_dark(&self.config));
+                    apply_fluent_style(ctx, fresh_p);
                     self.persist_and_notify();
                 }
             });
@@ -278,59 +314,29 @@ fn resolve_dark(cfg: &ZoneFlowConfig) -> bool {
     }
 }
 
-fn apply_theme(ctx: &egui::Context, cfg: &ZoneFlowConfig) {
-    let dark = resolve_dark(cfg);
-    let accent = accent_color(cfg);
-    let mut visuals = if dark {
-        Visuals::dark()
-    } else {
-        Visuals::light()
-    };
-
-    visuals.selection.bg_fill = accent.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.5_f32, accent);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.8));
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, accent);
-
-    if dark {
-        visuals.panel_fill = Color32::from_rgb(16, 22, 34);
-        visuals.window_fill = Color32::from_rgb(21, 28, 43);
-        visuals.extreme_bg_color = Color32::from_rgb(12, 16, 26);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 40, 60);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 51, 76);
-    } else {
-        visuals.panel_fill = Color32::from_rgb(245, 247, 251);
-        visuals.window_fill = Color32::from_rgb(255, 255, 255);
-        visuals.extreme_bg_color = Color32::from_rgb(236, 240, 248);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(233, 238, 247);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(220, 229, 244);
-    }
-
-    ctx.set_visuals(visuals);
-}
-
-/// Decodes the embedded official 64×64 ZoneFlow PNG logo into RGBA bytes.
 fn decode_brand_logo() -> (Vec<u8>, u32, u32) {
     let mut decoder = png::Decoder::new(Cursor::new(BRAND_LOGO_PNG));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     if let Ok(mut reader) = decoder.read_info()
-        && let Some(buf_size) = reader.output_buffer_size() {
-            let mut buf = vec![0u8; buf_size];
-            if let Ok(info) = reader.next_frame(&mut buf) {
-                let bytes = &buf[..info.buffer_size()];
-                let rgba = match info.color_type {
-                    png::ColorType::Rgba => bytes.to_vec(),
-                    png::ColorType::Rgb => bytes
-                        .as_chunks::<3>().0.iter()
-                        .flat_map(|c| [c[0], c[1], c[2], 255])
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                if rgba.len() == (info.width * info.height * 4) as usize {
-                    return (rgba, info.width, info.height);
-                }
+        && let Some(buf_size) = reader.output_buffer_size()
+    {
+        let mut buf = vec![0u8; buf_size];
+        if let Ok(info) = reader.next_frame(&mut buf) {
+            let bytes = &buf[..info.buffer_size()];
+            let rgba = match info.color_type {
+                png::ColorType::Rgba => bytes.to_vec(),
+                png::ColorType::Rgb => bytes
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|c| [c[0], c[1], c[2], 255])
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if rgba.len() == (info.width * info.height * 4) as usize {
+                return (rgba, info.width, info.height);
             }
         }
-    // Safe fallback if PNG ever fails to decode
+    }
     ([6, 182, 212, 255].repeat(32 * 32), 32, 32)
 }
