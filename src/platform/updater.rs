@@ -8,9 +8,10 @@ use serde::Deserialize;
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WINHTTP_OPTION_URL, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
+    WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption,
 };
 use windows::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptHash,
@@ -36,7 +37,7 @@ pub struct UpdateInfo {
     pub release_url: String,
     pub notes: String,
     pub exe_download_url: String,
-    pub checksums_url: Option<String>,
+    pub checksums_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,15 +210,14 @@ pub fn check_for_updates() -> Result<UpdateCheckOutcome, String> {
     // Validate download URL upfront
     let _ = parse_trusted_github_https_url(&exe_asset.browser_download_url)?;
 
-    let checksums_url = release
+    let checksums_asset = release
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-        .and_then(|a| {
-            parse_trusted_github_https_url(&a.browser_download_url)
-                .ok()
-                .map(|_| a.browser_download_url.clone())
-        });
+        .ok_or_else(|| {
+            "Release rejected: missing mandatory SHA256SUMS.txt integrity manifest".to_string()
+        })?;
+    let _ = parse_trusted_github_https_url(&checksums_asset.browser_download_url)?;
 
     let clean_ver = release.tag_name.trim_start_matches(['v', 'V']).to_string();
     Ok(UpdateCheckOutcome::Available(UpdateInfo {
@@ -226,8 +226,21 @@ pub fn check_for_updates() -> Result<UpdateCheckOutcome, String> {
         release_url: release.html_url,
         notes: release.body,
         exe_download_url: exe_asset.browser_download_url.clone(),
-        checksums_url,
+        checksums_url: checksums_asset.browser_download_url.clone(),
     }))
+}
+
+/// Verifies `exe_bytes` against `sums_text` in fail-closed mode (mandatory match required).
+pub fn verify_update_integrity(exe_bytes: &[u8], sums_text: &str) -> Result<(), String> {
+    let expected = extract_expected_sha256(sums_text, "zoneflow.exe")
+        .ok_or_else(|| "SHA256SUMS.txt does not contain a valid ZoneFlow.exe hash".to_string())?;
+    let actual = sha256_hex(exe_bytes)?;
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 integrity mismatch! Expected {expected}, got {actual}."
+        ));
+    }
+    Ok(())
 }
 
 /// Downloads the verified update binary and performs a safe, non-destructive in-place swap.
@@ -237,24 +250,15 @@ pub fn download_and_install_update(info: &UpdateInfo) -> Result<String, String> 
         return Err("Microsoft Store installs update automatically via Microsoft Store.".into());
     }
 
+    // Fail-closed: fetch and parse mandatory SHA256SUMS.txt before swapping anything
+    let sums_bytes = http_get_bytes(&info.checksums_url, 64 * 1024, false)?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+
     let exe_bytes = http_get_bytes(&info.exe_download_url, MAX_BINARY_BYTES, false)?;
     if exe_bytes.len() < 64 * 1024 || &exe_bytes[0..2] != b"MZ" {
         return Err("Downloaded update is not a valid Windows PE executable.".into());
     }
-
-    // Verify SHA-256 against SHA256SUMS.txt whenever provided by the release
-    if let Some(sums_url) = &info.checksums_url {
-        let sums_bytes = http_get_bytes(sums_url, 64 * 1024, false)?;
-        let sums_text = String::from_utf8_lossy(&sums_bytes);
-        if let Some(expected) = extract_expected_sha256(&sums_text, "zoneflow.exe") {
-            let actual = sha256_hex(&exe_bytes)?;
-            if actual != expected {
-                return Err(format!(
-                    "SHA-256 integrity mismatch! Expected {expected}, got {actual}."
-                ));
-            }
-        }
-    }
+    verify_update_integrity(&exe_bytes, &sums_text)?;
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Failed to locate current exe: {e}"))?;
@@ -399,6 +403,10 @@ fn http_get_bytes(url: &str, max_bytes: usize, github_api_accept: bool) -> Resul
         WinHttpReceiveResponse(request.0, std::ptr::null_mut())
             .map_err(|e| format!("No HTTP response: {e}"))?;
 
+        // Re-verify the final post-redirect URL stays strictly on a trusted GitHub HTTPS host
+        let final_url = query_final_request_url(request.0)?;
+        let _ = parse_trusted_github_https_url(&final_url)?;
+
         let mut status_code: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
         WinHttpQueryHeaders(
@@ -450,6 +458,26 @@ fn http_get_bytes(url: &str, max_bytes: usize, github_api_accept: bool) -> Resul
     }
 }
 
+unsafe fn query_final_request_url(request: *mut c_void) -> Result<String, String> {
+    let mut byte_len: u32 = 0;
+    let _ = unsafe { WinHttpQueryOption(request, WINHTTP_OPTION_URL, None, &mut byte_len) };
+    if byte_len == 0 || byte_len > 16384 {
+        return Err("Failed to verify final redirect URL".into());
+    }
+    let mut buf = vec![0u8; byte_len as usize];
+    unsafe { WinHttpQueryOption(request, WINHTTP_OPTION_URL, Some(buf.as_mut_ptr().cast()), &mut byte_len) }
+        .map_err(|e| format!("WinHttpQueryOption(URL) failed: {e}"))?;
+    let u16_count = (byte_len as usize) / 2;
+    let wide: Vec<u16> = buf[..u16_count * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&ch| ch != 0)
+        .collect();
+    Ok(String::from_utf16_lossy(&wide))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +525,17 @@ mod tests {
             extract_expected_sha256(txt, "zoneflow.exe").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+    }
+
+    #[test]
+    fn integrity_verification_is_strictly_fail_closed() {
+        let valid_sums =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  ZoneFlow.exe\n";
+        assert!(verify_update_integrity(b"abc", valid_sums).is_ok());
+        // Tampered payload rejected
+        assert!(verify_update_integrity(b"abd", valid_sums).is_err());
+        // Missing ZoneFlow.exe entry rejected (fail-closed)
+        assert!(verify_update_integrity(b"abc", "deadbeef  other.exe\n").is_err());
+        assert!(verify_update_integrity(b"abc", "").is_err());
     }
 }
