@@ -1,0 +1,45 @@
+name: Release ZoneFlow
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run strict lints and tests
+        shell: pwsh
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build release EXE, SHA256SUMS, and MSIX
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = if ($tag -match '^v(\d+\.\d+\.\d+)$') { "$($Matches[1]).0" } else { "1.0.0.0" }
+          .\scripts\package-msix.ps1 -Version $ver
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ZoneFlow.exe
+            dist/SHA256SUMS.txt
+            dist/*.msix

@@ -1,0 +1,106 @@
+<#
+.SYNOPSIS
+    Builds release ZoneFlow.exe, generates SHA256SUMS.txt, and packages a Microsoft Store-ready MSIX.
+#>
+param(
+    [string]$IdentityName = "ZoneFlow.WindowZones",
+    [string]$Publisher = "CN=ZoneFlow",
+    [string]$Version = "1.0.0.0",
+    [switch]$DevSign
+)
+
+$ErrorActionPreference = "Stop"
+
+# Strict parameter validation (prevents manifest XML injection)
+if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "Version must be 4-part numeric (e.g. 1.0.0.0). Got: '$Version'"
+}
+if ($IdentityName -notmatch '^[A-Za-z0-9.\-]{3,50}$') {
+    throw "IdentityName contains invalid characters: '$IdentityName'"
+}
+if ($Publisher -notmatch '^CN=[^<>\"&]+$') {
+    throw "Publisher must be a valid distinguished name starting with CN=. Got: '$Publisher'"
+}
+
+$root = Split-Path -Parent $PSScriptRoot
+$distDir = Join-Path $root "dist"
+$stageDir = Join-Path $distDir "msix_stage"
+$outExe = Join-Path $distDir "ZoneFlow.exe"
+$outMsix = Join-Path $distDir "ZoneFlow_${Version}_x64.msix"
+$outSums = Join-Path $distDir "SHA256SUMS.txt"
+
+$kitsBin = "C:\Program Files (x86)\Windows Kits\10\bin"
+$makeappx = Get-ChildItem $kitsBin -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending |
+    ForEach-Object { Join-Path $_.FullName "x64\makeappx.exe" } |
+    Where-Object { Test-Path $_ } |
+    Select-Object -First 1
+
+if (-not $makeappx) {
+    throw "makeappx.exe not found under '$kitsBin'. Install the Windows 10/11 SDK."
+}
+
+Write-Host "==> Ensuring Microsoft Store MSIX assets are up to date..."
+& (Join-Path $PSScriptRoot "generate-assets.ps1")
+
+Write-Host "==> Building release binary (cargo build --release)..."
+Push-Location $root
+try {
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
+} finally {
+    Pop-Location
+}
+
+$exePath = Join-Path $root "target\release\zoneflow.exe"
+if (-not (Test-Path $exePath)) { throw "Release binary not found at $exePath" }
+
+if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $distDir, $stageDir, (Join-Path $stageDir "Assets") | Out-Null
+
+Copy-Item $exePath $outExe -Force
+Copy-Item $exePath (Join-Path $stageDir "zoneflow.exe") -Force
+Copy-Item (Join-Path $root "msix\Assets\*") (Join-Path $stageDir "Assets") -Force
+
+$escIdentity = [System.Security.SecurityElement]::Escape($IdentityName)
+$escPublisher = [System.Security.SecurityElement]::Escape($Publisher)
+$escVersion = [System.Security.SecurityElement]::Escape($Version)
+
+$manifestText = Get-Content (Join-Path $root "msix\Package.appxmanifest") -Raw
+$manifestText = $manifestText -replace 'Name="ZoneFlow\.WindowZones"', "Name=`"$escIdentity`""
+$manifestText = $manifestText -replace 'Publisher="CN=ZoneFlow"', "Publisher=`"$escPublisher`""
+$manifestText = $manifestText -replace 'Version="1\.0\.0\.0"', "Version=`"$escVersion`""
+[System.IO.File]::WriteAllText((Join-Path $stageDir "AppxManifest.xml"), $manifestText, [System.Text.UTF8Encoding]::new($false))
+
+if (Test-Path $outMsix) { Remove-Item $outMsix -Force }
+Write-Host "==> Packing MSIX via $makeappx ..."
+& $makeappx pack /d $stageDir /p $outMsix /o
+if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with code $LASTEXITCODE" }
+
+if ($DevSign) {
+    $signtool = Join-Path (Split-Path -Parent $makeappx) "signtool.exe"
+    $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $Publisher -and $_.HasPrivateKey } | Select-Object -First 1
+    if (-not $cert) {
+        Write-Host "==> Creating self-signed dev cert for $Publisher ..."
+        $cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher -KeyUsage DigitalSignature `
+            -FriendlyName "ZoneFlow Local Dev Cert" -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+    }
+    Write-Host "==> Signing MSIX for local sideloading..."
+    & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $outMsix
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed with code $LASTEXITCODE" }
+}
+
+# Generate SHA256SUMS.txt for verified GitHub Releases & in-app auto-updater
+$exeHash = (Get-FileHash $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$msixHash = (Get-FileHash $outMsix -Algorithm SHA256).Hash.ToLowerInvariant()
+$sumsContent = "$exeHash  ZoneFlow.exe`n$msixHash  $(Split-Path -Leaf $outMsix)`n"
+[System.IO.File]::WriteAllText($outSums, $sumsContent, [System.Text.UTF8Encoding]::new($false))
+
+$exeMb = [Math]::Round((Get-Item $outExe).Length / 1MB, 2)
+$msixMb = [Math]::Round((Get-Item $outMsix).Length / 1MB, 2)
+Write-Host ""
+Write-Host "SUCCESS!"
+Write-Host "  Standalone EXE : $outExe ($exeMb MB)"
+Write-Host "  MSIX Package   : $outMsix ($msixMb MB)"
+Write-Host "  SHA256SUMS     : $outSums"

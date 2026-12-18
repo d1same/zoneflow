@@ -1,0 +1,7 @@
+/target
+/dist
+/*.msix
+/*.cer
+/*.pfx
+**/*.rs.bk
+*.pdb
