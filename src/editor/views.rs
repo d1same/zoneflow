@@ -1,23 +1,23 @@
 use std::collections::HashMap;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Pos2, Rect, RichText, Sense, Vec2};
+use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
 
 use crate::editor::canvas_widget::{
-    ZoneCanvasState, draw_interactive_zone_editor, draw_layout_thumbnail, draw_monitor_map,
-    draw_overlay_live_preview,
+    draw_layout_thumbnail, draw_monitor_map, draw_overlay_live_preview,
 };
 use crate::editor::theme::{
-    NavIcon, Palette, card, color_swatch, control_row, hairline, keycaps, page_header,
-    primary_button, segmented_control, toggle_row,
+    NavIcon, Palette, card, color_swatch, control_row, hairline, keycaps, page_header, pill_badge,
+    primary_button, primary_button_enabled, secondary_button, secondary_button_enabled,
+    segmented_control, styled_text_edit, toggle_row,
 };
 use crate::model::config::{
     ActivationTrigger, AutoSnapRule, ThemePreference, WorkspaceProfile, ZoneFlowConfig,
     parse_hex_rgb,
 };
-use crate::model::geometry::{MonitorInfo, NormRect, topology_signature};
-use crate::model::layout::{LayoutKind, SplitAxis, SplitNode, ZoneLayout};
+use crate::model::geometry::{MonitorInfo, topology_signature};
 use crate::model::rules::WindowIdentity;
 use crate::platform::ipc::{EVENT_ARRANGE_NOW, EVENT_RESTORE_NOW, signal_named_event};
 use crate::platform::startup::{is_packaged_msix, set_startup_enabled};
@@ -89,7 +89,6 @@ pub struct EditorUiState {
     pub auto_snap_subtab: AutoSnapSubTab,
     pub selected_monitor_idx: usize,
     pub editing_layout_id: String,
-    pub canvas_state: ZoneCanvasState,
     pub running_windows: Vec<WindowIdentity>,
     pub new_profile_name: String,
     pub new_rule_process: String,
@@ -121,7 +120,6 @@ impl EditorUiState {
             auto_snap_subtab: AutoSnapSubTab::Rules,
             selected_monitor_idx: 0,
             editing_layout_id: initial_layout_id,
-            canvas_state: ZoneCanvasState::default(),
             running_windows,
             new_profile_name: String::new(),
             new_rule_process: String::new(),
@@ -187,16 +185,26 @@ pub fn render_layouts_tab(
     // Header row with clean Display & Profile pills on right
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new("Layouts").size(22.0).strong().color(p.text_primary));
             ui.label(
-                RichText::new("Pick a preset or click any zone to split and drag dividers.")
+                RichText::new("Layouts")
+                    .size(22.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.label(
+                RichText::new("Pick a preset for each display, or edit any grid directly on your monitor.")
                     .size(13.0)
                     .color(p.text_secondary),
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(prof) = cfg.active_profile() {
-                pill_badge(ui, &format!("Profile: {}", prof.name), p.accent_text, p.accent_soft);
+                pill_badge(
+                    ui,
+                    &format!("Profile: {}", prof.name),
+                    p.accent_text,
+                    p.accent_soft,
+                );
             }
             if monitors.len() == 1
                 && let Some(mon) = monitors.first()
@@ -211,27 +219,28 @@ pub fn render_layouts_tab(
         });
     });
 
-    ui.add_space(14.0);
+    ui.add_space(10.0);
 
-    // Show spatial Multi-Monitor Map only when 2+ displays are connected (keeps single-monitor super clean!)
+    // 1. Multi-Monitor Selector (only shown when 2+ displays are connected)
     if monitors.len() > 1 {
         card(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Select Display")
-                        .size(14.0)
+                    RichText::new("Displays")
+                        .size(14.5)
                         .strong()
                         .color(p.text_primary),
                 );
                 if let Some(mon) = monitors.get(st.selected_monitor_idx) {
+                    let assigned_name = &cfg.layout_for_monitor(&mon.id).name;
                     ui.label(
-                        RichText::new(format!("— {}", mon.friendly_name))
+                        RichText::new(format!("•  Active layout: {assigned_name}"))
                             .size(12.5)
                             .color(p.text_secondary),
                     );
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             if let Some(clicked_idx) = draw_monitor_map(ui, monitors, st.selected_monitor_idx, p) {
                 st.selected_monitor_idx = clicked_idx;
                 if let Some(mon) = monitors.get(clicked_idx) {
@@ -239,279 +248,184 @@ pub fn render_layouts_tab(
                 }
             }
         });
-        ui.add_space(14.0);
+        ui.add_space(10.0);
     }
 
-    // 1. Clean Preset & Custom Layout Strip
+    // Always keep the active layout strictly synced to the currently selected display
+    let selected_mon_id = monitors
+        .get(st.selected_monitor_idx)
+        .map(|m| m.id.clone())
+        .unwrap_or_default();
+    let assigned_id = if !selected_mon_id.is_empty() {
+        cfg.layout_for_monitor(&selected_mon_id).id.clone()
+    } else {
+        st.editing_layout_id.clone()
+    };
+    st.editing_layout_id = assigned_id.clone();
+
+    // 2. Clean, Spacious Layout Picker + On-Screen Editor Launch
+    let mut delete_layout_id: Option<String> = None;
+
     card(p).show(ui, |ui| {
+        let heading = if monitors.len() > 1 {
+            format!("Layouts for Display {}", st.selected_monitor_idx + 1)
+        } else {
+            "Choose a Layout".to_string()
+        };
+
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Templates & Saved Layouts")
-                    .size(14.5)
+                RichText::new(heading)
+                    .size(15.0)
                     .strong()
                     .color(p.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("+ Freeform").clicked() {
-                    let id = unique_id("custom-canvas");
-                    cfg.layouts.push(ZoneLayout {
-                        id: id.clone(),
-                        name: format!("Canvas {}", cfg.layouts.len() + 1),
-                        kind: LayoutKind::Canvas(vec![
-                            NormRect::new(0.0, 0.0, 0.55, 1.0),
-                            NormRect::new(0.55, 0.0, 0.45, 0.5),
-                            NormRect::new(0.55, 0.5, 0.45, 0.5),
-                        ]),
-                        spacing: 8,
-                        is_builtin: false,
-                    });
-                    st.editing_layout_id = id.clone();
-                    if let Some(mon) = monitors.get(st.selected_monitor_idx) {
-                        cfg.set_monitor_layout(&mon.id, &id);
-                    }
-                    dirty = true;
-                }
-                if ui.button("+ New Grid").clicked() {
-                    let id = unique_id("custom-grid");
-                    cfg.layouts.push(ZoneLayout {
-                        id: id.clone(),
-                        name: format!("Grid {}", cfg.layouts.len() + 1),
-                        kind: LayoutKind::Grid(SplitNode::split_vertical(
-                            0.5,
-                            SplitNode::Leaf,
-                            SplitNode::Leaf,
-                        )),
-                        spacing: 8,
-                        is_builtin: false,
-                    });
-                    st.editing_layout_id = id.clone();
-                    if let Some(mon) = monitors.get(st.selected_monitor_idx) {
-                        cfg.set_monitor_layout(&mon.id, &id);
-                    }
-                    dirty = true;
+                if primary_button(ui, "+ New Layout on Screen", p).clicked() {
+                    spawn_on_screen_editor(&selected_mon_id, None);
+                    st.status_banner = "Opened blank grid on screen".into();
                 }
             });
         });
 
         ui.add_space(10.0);
-        let assigned_id = monitors
-            .get(st.selected_monitor_idx)
-            .map(|m| cfg.layout_for_monitor(&m.id).id.clone())
-            .unwrap_or_else(|| st.editing_layout_id.clone());
 
-        egui::ScrollArea::horizontal()
-            .id_salt("layout_gallery_v2")
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                ui.horizontal(|ui| {
-                    let layouts_snapshot = cfg.layouts.clone();
-                    for layout in &layouts_snapshot {
-                        let is_assigned = layout.id == assigned_id;
-                        let card_size = Vec2::new(114.0, 84.0);
-                        let (rect, resp) = ui.allocate_exact_size(card_size, Sense::click());
-                        let thumb_rect = Rect::from_min_max(
-                            rect.min,
-                            Pos2::new(rect.max.x, rect.max.y - 22.0),
-                        );
-                        draw_layout_thumbnail(
-                            ui,
-                            thumb_rect,
-                            layout,
-                            is_assigned,
-                            resp.hovered(),
-                            p,
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.center().x, rect.max.y - 9.0),
-                            egui::Align2::CENTER_CENTER,
-                            &layout.name,
-                            egui::FontId::proportional(11.5),
-                            if is_assigned {
-                                p.accent_text
-                            } else {
-                                p.text_secondary
-                            },
-                        );
-                        if resp.clicked() {
-                            st.editing_layout_id = layout.id.clone();
-                            if let Some(mon) = monitors.get(st.selected_monitor_idx) {
-                                cfg.set_monitor_layout(&mon.id, &layout.id);
-                                dirty = true;
-                            }
-                        }
-                    }
-                });
-            });
-    });
+        // Clean wrapped grid of big, legible layout cards (no awkward horizontal scrolling!)
+        let layouts_snapshot = cfg.layouts.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+            for layout in &layouts_snapshot {
+                let is_assigned = layout.id == assigned_id;
+                let card_size = Vec2::new(134.0, 90.0);
+                let (rect, resp) = ui.allocate_exact_size(card_size, Sense::click());
+                let thumb_rect =
+                    Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 21.0));
+                draw_layout_thumbnail(ui, thumb_rect, layout, is_assigned, resp.hovered(), p);
 
-    ui.add_space(14.0);
-
-    // 2. Center-Stage Visual Zone Editor Card
-    let editing_idx = cfg
-        .layouts
-        .iter()
-        .position(|l| l.id == st.editing_layout_id)
-        .unwrap_or(0);
-
-    let mut delete_layout = false;
-    let mut duplicate_layout = false;
-
-    card(p).show(ui, |ui| {
-        if let Some(layout) = cfg.layouts.get_mut(editing_idx) {
-            // Top bar: Name + Mode pill + Duplicate / Delete
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Customize Layout")
-                        .size(14.5)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.add_space(6.0);
-                if ui
-                    .add(egui::TextEdit::singleline(&mut layout.name).desired_width(170.0))
-                    .changed()
-                {
-                    dirty = true;
-                }
-
-                let mode_tag = match layout.kind {
-                    LayoutKind::Grid(_) => "Grid",
-                    LayoutKind::Canvas(_) => "Freeform",
-                };
-                pill_badge(ui, mode_tag, p.text_secondary, p.bg_subtle);
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !layout.is_builtin && ui.button("Delete").clicked() {
-                        delete_layout = true;
-                    }
-                    if ui.button("Duplicate").clicked() {
-                        duplicate_layout = true;
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
-
-            // Big calm interactive zone canvas
-            let mon_ref = monitors.get(st.selected_monitor_idx);
-            if draw_interactive_zone_editor(
-                ui,
-                layout,
-                mon_ref,
-                cfg.behavior.zero_gap_mode,
-                &mut st.canvas_state,
-                p,
-            ) {
-                dirty = true;
-            }
-
-            ui.add_space(10.0);
-
-            // Clean bottom toolbar: zone actions + gap controls flowing naturally with zero overlap
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let sel = st.canvas_state.selected_zone;
-                match &mut layout.kind {
-                    LayoutKind::Grid(root) => {
-                        if ui.button("Split Left / Right").clicked()
-                            && root.split_leaf(sel, SplitAxis::Vertical)
-                        {
-                            dirty = true;
-                        }
-                        if ui.button("Split Top / Bottom").clicked()
-                            && root.split_leaf(sel, SplitAxis::Horizontal)
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .add_enabled(root.leaf_count() > 1, egui::Button::new("Merge Zone"))
-                            .clicked()
-                            && root.remove_leaf(sel)
-                        {
-                            st.canvas_state.selected_zone = sel.saturating_sub(1);
-                            dirty = true;
-                        }
-                        if ui
-                            .button("Freeform")
-                            .on_hover_text("Convert to freeform canvas for overlapping zones")
-                            .clicked()
-                        {
-                            layout.convert_to_canvas();
-                            dirty = true;
-                        }
-                    }
-                    LayoutKind::Canvas(rects) => {
-                        if ui.button("+ Add Zone").clicked() {
-                            rects.push(NormRect::new(0.20, 0.20, 0.45, 0.55));
-                            st.canvas_state.selected_zone = rects.len() - 1;
-                            dirty = true;
-                        }
-                        if ui
-                            .add_enabled(rects.len() > 1, egui::Button::new("Remove Zone"))
-                            .clicked()
-                            && sel < rects.len()
-                        {
-                            rects.remove(sel);
-                            st.canvas_state.selected_zone = sel.saturating_sub(1);
-                            dirty = true;
-                        }
-                    }
-                }
-
-                ui.add_space(8.0);
-                let is_zero = cfg.behavior.zero_gap_mode || layout.spacing == 0;
-                let mut gap_choice = is_zero;
-                if segmented_control(
-                    ui,
-                    &mut gap_choice,
-                    &[(false, "Spaced"), (true, "No Gap")],
-                    p,
-                ) {
-                    if gap_choice {
-                        layout.spacing = 0;
+                // Clean label below thumbnail
+                ui.painter().text(
+                    Pos2::new(rect.center().x, rect.max.y - 9.0),
+                    egui::Align2::CENTER_CENTER,
+                    &layout.name,
+                    egui::FontId::proportional(11.5),
+                    if is_assigned {
+                        p.accent_text
                     } else {
-                        cfg.behavior.zero_gap_mode = false;
-                        if layout.spacing == 0 {
-                            layout.spacing = 8;
-                        }
-                    }
-                    dirty = true;
-                }
-                if !is_zero {
-                    ui.spacing_mut().slider_width = 88.0;
-                    if ui
-                        .add(egui::Slider::new(&mut layout.spacing, 2..=32).suffix(" px"))
-                        .changed()
-                    {
+                        p.text_primary
+                    },
+                );
+
+                if resp.clicked() {
+                    st.editing_layout_id = layout.id.clone();
+                    if !selected_mon_id.is_empty() {
+                        cfg.set_monitor_layout(&selected_mon_id, &layout.id);
                         dirty = true;
                     }
                 }
+            }
+        });
+
+        ui.add_space(10.0);
+        hairline(ui, p);
+        ui.add_space(6.0);
+
+        // Simple, logical footer bar for the currently selected layout
+        if let Some(layout) = cfg.layouts.iter_mut().find(|l| l.id == assigned_id) {
+            let layout_id_clone = layout.id.clone();
+            let is_builtin = layout.is_builtin;
+            let zone_count = layout.zone_count();
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}  •  {} zone(s)", layout.name, zone_count))
+                            .size(13.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    let desc = if is_builtin {
+                        "Click Edit on Screen to customize a copy right on your monitor."
+                    } else {
+                        "Click Edit on Screen to split, drag dividers, or remove zones right on your monitor."
+                    };
+                    ui.label(RichText::new(desc).size(12.0).color(p.text_secondary));
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Edit on Screen", p).clicked() {
+                        spawn_on_screen_editor(&selected_mon_id, Some(&layout_id_clone));
+                        st.status_banner = "Opened layout editor on monitor".into();
+                    }
+
+                    if !is_builtin && secondary_button(ui, "Delete", p).clicked() {
+                        delete_layout_id = Some(layout_id_clone);
+                    }
+
+                    let is_zero = cfg.behavior.zero_gap_mode || layout.spacing == 0;
+                    let mut gap_choice = is_zero;
+                    if segmented_control(
+                        ui,
+                        &mut gap_choice,
+                        &[(false, "Spaced"), (true, "No Gap")],
+                        p,
+                    ) {
+                        if gap_choice {
+                            layout.spacing = 0;
+                        } else {
+                            cfg.behavior.zero_gap_mode = false;
+                            if layout.spacing == 0 {
+                                layout.spacing = 8;
+                            }
+                        }
+                        dirty = true;
+                    }
+                    if !is_zero {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(146.0, 32.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().slider_width = 86.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut layout.spacing, 2..=32)
+                                            .suffix(" px"),
+                                    )
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                            },
+                        );
+                    }
+                });
             });
         }
     });
 
-    if duplicate_layout {
-        if let Some(orig) = cfg.layouts.get(editing_idx).cloned() {
-            let id = unique_id("custom");
-            let mut copy = orig;
-            copy.id = id.clone();
-            copy.name = format!("{} Copy", copy.name);
-            copy.is_builtin = false;
-            cfg.layouts.push(copy);
-            st.editing_layout_id = id.clone();
-            if let Some(mon) = monitors.get(st.selected_monitor_idx) {
-                cfg.set_monitor_layout(&mon.id, &id);
-            }
-            dirty = true;
-        }
-    } else if delete_layout && cfg.layouts.len() > 1 {
-        cfg.layouts.remove(editing_idx);
+    if let Some(del_id) = delete_layout_id
+        && cfg.layouts.len() > 1
+    {
+        cfg.layouts.retain(|l| l.id != del_id);
         cfg.sanitize();
-        st.editing_layout_id = cfg.layouts[0].id.clone();
+        if !selected_mon_id.is_empty() {
+            st.editing_layout_id = cfg.layout_for_monitor(&selected_mon_id).id.clone();
+        }
         dirty = true;
     }
 
     dirty
+}
+
+fn spawn_on_screen_editor(monitor_id: &str, layout_id: Option<&str>) {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = Command::new(exe);
+        cmd.arg("--edit-layout");
+        cmd.arg(if monitor_id.is_empty() { "_" } else { monitor_id });
+        if let Some(lid) = layout_id {
+            cmd.arg(lid);
+        }
+        let _ = cmd.spawn();
+    }
 }
 
 pub fn render_auto_snap_tab(
@@ -541,7 +455,7 @@ pub fn render_auto_snap_tab(
                     "Start ZoneFlow tray app first".into()
                 };
             }
-            if ui.button("Restore Zones").clicked() {
+            if secondary_button(ui, "Restore Zones", p).clicked() {
                 let ok = signal_named_event(EVENT_RESTORE_NOW);
                 st.status_banner = if ok {
                     "Restored remembered zones".into()
@@ -594,7 +508,7 @@ fn render_rules_section(
         );
         ui.add_space(8.0);
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("running_app_picker_v2")
                 .selected_text(if st.new_rule_process.is_empty() {
                     "Pick open app..."
@@ -614,16 +528,16 @@ fn render_rules_section(
                     }
                 });
 
-            ui.add(
-                egui::TextEdit::singleline(&mut st.new_rule_process)
-                    .hint_text("Process (e.g. Code.exe)")
-                    .desired_width(165.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut st.new_rule_title)
-                    .hint_text("Title filter (optional)")
-                    .desired_width(165.0),
-            );
+            ui.add(styled_text_edit(
+                &mut st.new_rule_process,
+                "Process (e.g. Code.exe)",
+                175.0,
+            ));
+            ui.add(styled_text_edit(
+                &mut st.new_rule_title,
+                "Title filter (optional)",
+                175.0,
+            ));
         });
 
         ui.add_space(8.0);
@@ -634,7 +548,7 @@ fn render_rules_section(
             .map(|m| cfg.layout_for_monitor(&m.id).zone_count())
             .unwrap_or(4);
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             let cur_mon_label = monitors
                 .iter()
                 .find(|m| m.id == st.new_rule_monitor_id)
@@ -657,7 +571,26 @@ fn render_rules_section(
             ui.label(RichText::new("Target Zones:").color(p.text_secondary));
             for z in 0..zone_count {
                 let active = st.new_rule_zones.contains(&z);
-                if ui.selectable_label(active, format!("{}", z + 1)).clicked() {
+                let (zr, zresp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                let fill = if active { p.accent_soft } else { p.bg_subtle };
+                let border = if active { p.accent } else { p.border };
+                let txt = if active { p.accent_text } else { p.text_primary };
+                ui.painter()
+                    .rect_filled(zr, egui::CornerRadius::same(6), fill);
+                ui.painter().rect_stroke(
+                    zr,
+                    egui::CornerRadius::same(6),
+                    egui::Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, border),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    zr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", z + 1),
+                    egui::FontId::proportional(12.5),
+                    txt,
+                );
+                if zresp.clicked() {
                     if active {
                         st.new_rule_zones.retain(|&i| i != z);
                     } else {
@@ -671,17 +604,7 @@ fn render_rules_section(
                 let can_add = (!st.new_rule_process.trim().is_empty()
                     || !st.new_rule_title.trim().is_empty())
                     && !st.new_rule_zones.is_empty();
-                if ui
-                    .add_enabled(
-                        can_add,
-                        egui::Button::new(
-                            RichText::new("+ Add Rule").strong().color(Color32::WHITE),
-                        )
-                        .fill(if can_add { p.accent } else { p.bg_subtle })
-                        .corner_radius(CornerRadius::same(8)),
-                    )
-                    .clicked()
-                {
+                if primary_button_enabled(ui, can_add, "+ Add Rule", p).clicked() {
                     cfg.auto_snap_rules.push(AutoSnapRule {
                         id: unique_id("rule"),
                         enabled: true,
@@ -754,7 +677,7 @@ fn render_rules_section(
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Remove").clicked() {
+                        if secondary_button(ui, "Remove", p).clicked() {
                             remove_idx = Some(idx);
                         }
                         if ui.checkbox(&mut rule.auto_on_launch, "On launch").changed() {
@@ -788,11 +711,11 @@ fn render_profiles_section(
 
     card(p).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut st.new_profile_name)
-                    .hint_text("New profile name (e.g. Coding Desk, Laptop Only)")
-                    .desired_width(300.0),
-            );
+            ui.add(styled_text_edit(
+                &mut st.new_profile_name,
+                "New profile name (e.g. Coding Desk, Laptop Only)",
+                300.0,
+            ));
             if primary_button(ui, "+ Create Profile", p).clicked() {
                 let name = if st.new_profile_name.trim().is_empty() {
                     format!("Profile {}", cfg.profiles.len() + 1)
@@ -834,28 +757,28 @@ fn render_profiles_section(
         card(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::TextEdit::singleline(&mut prof.name).desired_width(190.0))
+                    .add(styled_text_edit(&mut prof.name, "Profile name", 190.0))
                     .changed()
                 {
                     dirty = true;
                 }
                 if is_active {
                     pill_badge(ui, "Active", p.accent_text, p.accent_soft);
-                } else if ui.button("Switch to Profile").clicked() {
+                } else if secondary_button(ui, "Switch to Profile", p).clicked() {
                     activate_id = Some(prof.id.clone());
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if profile_count > 1 && ui.button("Delete").clicked() {
+                    if profile_count > 1 && secondary_button(ui, "Delete", p).clicked() {
                         remove_idx = Some(idx);
                     }
                     if is_bound_here {
-                        if ui.button("Unbind Displays").clicked() {
+                        if secondary_button(ui, "Unbind Displays", p).clicked() {
                             prof.bound_topology = None;
                             dirty = true;
                         }
                         pill_badge(ui, "Auto-switches for this setup", p.success, p.bg_subtle);
-                    } else if ui.button("Auto-bind to Current Displays").clicked() {
+                    } else if secondary_button(ui, "Auto-bind to Current Displays", p).clicked() {
                         prof.bound_topology = Some(current_topology.clone());
                         dirty = true;
                     }
@@ -1114,12 +1037,14 @@ pub fn render_shortcuts_tab(
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut st.new_excluded_app)
-                    .hint_text("Process name (e.g. obs64.exe)")
-                    .desired_width(210.0),
-            );
-            if ui.button("+ Exclude").clicked() && !st.new_excluded_app.trim().is_empty() {
+            ui.add(styled_text_edit(
+                &mut st.new_excluded_app,
+                "Process name (e.g. obs64.exe)",
+                220.0,
+            ));
+            if secondary_button(ui, "+ Exclude", p).clicked()
+                && !st.new_excluded_app.trim().is_empty()
+            {
                 cfg.behavior
                     .excluded_apps
                     .push(st.new_excluded_app.trim().to_ascii_lowercase());
@@ -1178,66 +1103,120 @@ pub fn render_appearance_tab(
             "Highlight color used on active zones and UI accents.",
             p,
             |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cfg.appearance.highlight_hex)
-                                .desired_width(76.0),
-                        )
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    let swatches = [
-                        ("Rose", "#F43F5E"),
-                        ("Amber", "#F59E0B"),
-                        ("Emerald", "#10B981"),
-                        ("Indigo", "#818CF8"),
-                        ("Cobalt", "#3B82F6"),
-                        ("Sky", "#38BDF8"),
-                        ("Teal", "#06B6D4"),
-                    ];
-                    for (name, hex) in swatches {
-                        let (r, g, b) = parse_hex_rgb(hex).unwrap_or((6, 182, 212));
-                        let selected = cfg.appearance.highlight_hex.eq_ignore_ascii_case(hex);
-                        if color_swatch(ui, Color32::from_rgb(r, g, b), name, selected, p) {
-                            cfg.appearance.highlight_hex = hex.to_string();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(316.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let swatches = [
+                            ("Teal", "#06B6D4"),
+                            ("Sky", "#38BDF8"),
+                            ("Cobalt", "#3B82F6"),
+                            ("Indigo", "#818CF8"),
+                            ("Emerald", "#10B981"),
+                            ("Amber", "#F59E0B"),
+                            ("Rose", "#F43F5E"),
+                        ];
+                        for (name, hex) in swatches {
+                            let (r, g, b) = parse_hex_rgb(hex).unwrap_or((6, 182, 212));
+                            let selected = cfg.appearance.highlight_hex.eq_ignore_ascii_case(hex);
+                            if color_swatch(ui, Color32::from_rgb(r, g, b), name, selected, p) {
+                                cfg.appearance.highlight_hex = hex.to_string();
+                                dirty = true;
+                            }
+                        }
+                        if ui
+                            .add(styled_text_edit(
+                                &mut cfg.appearance.highlight_hex,
+                                "#06B6D4",
+                                80.0,
+                            ))
+                            .changed()
+                        {
                             dirty = true;
                         }
-                    }
-                });
+                    },
+                );
             },
         );
         hairline(ui, p);
 
-        control_row(ui, "Active Zone Opacity", "Opacity of the highlighted zone under your cursor.", p, |ui| {
-            if ui
-                .add(egui::Slider::new(&mut cfg.appearance.active_opacity, 0.20..=0.85))
-                .changed()
-            {
-                dirty = true;
-            }
-        });
+        control_row(
+            ui,
+            "Active Zone Opacity",
+            "Opacity of the highlighted zone under your cursor.",
+            p,
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(210.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if ui
+                            .add(egui::Slider::new(
+                                &mut cfg.appearance.active_opacity,
+                                0.20..=0.85,
+                            ))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    },
+                );
+            },
+        );
         hairline(ui, p);
 
-        control_row(ui, "Inactive Zone Opacity", "Background translucency for non-hovered zones.", p, |ui| {
-            if ui
-                .add(egui::Slider::new(&mut cfg.appearance.inactive_opacity, 0.08..=0.60))
-                .changed()
-            {
-                dirty = true;
-            }
-        });
+        control_row(
+            ui,
+            "Inactive Zone Opacity",
+            "Background translucency for non-hovered zones.",
+            p,
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(210.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if ui
+                            .add(egui::Slider::new(
+                                &mut cfg.appearance.inactive_opacity,
+                                0.08..=0.60,
+                            ))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    },
+                );
+            },
+        );
         hairline(ui, p);
 
-        control_row(ui, "Corner Roundness", "Rounded corner radius on zone overlays.", p, |ui| {
-            if ui
-                .add(egui::Slider::new(&mut cfg.appearance.corner_radius, 0.0..=24.0).suffix(" px"))
-                .changed()
-            {
-                dirty = true;
-            }
-        });
+        control_row(
+            ui,
+            "Corner Roundness",
+            "Rounded corner radius on zone overlays.",
+            p,
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(210.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut cfg.appearance.corner_radius,
+                                    0.0..=24.0,
+                                )
+                                .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    },
+                );
+            },
+        );
         hairline(ui, p);
 
         if toggle_row(
@@ -1322,13 +1301,13 @@ pub fn render_appearance_tab(
         hairline(ui, p);
 
         ui.horizontal(|ui| {
-            if ui.button("Copy Config JSON").clicked()
+            if secondary_button(ui, "Copy Config JSON", p).clicked()
                 && let Ok(json) = serde_json::to_string_pretty(cfg)
             {
                 ui.ctx().copy_text(json);
                 st.status_banner = "Copied config JSON to clipboard".into();
             }
-            if ui.button("Reset to Defaults").clicked() {
+            if secondary_button(ui, "Reset to Defaults", p).clicked() {
                 *cfg = ZoneFlowConfig::default();
                 st.status_banner = "Reset configuration to defaults".into();
                 dirty = true;
@@ -1367,10 +1346,7 @@ pub fn render_appearance_tab(
                         st.update_status,
                         UpdateUiStatus::Checking | UpdateUiStatus::Installing(_)
                     );
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Check for Updates"))
-                        .clicked()
-                    {
+                    if secondary_button_enabled(ui, !busy, "Check for Updates", p).clicked() {
                         st.update_status = UpdateUiStatus::Checking;
                         let (tx, rx) = mpsc::channel();
                         st.update_rx = Some(rx);
@@ -1452,16 +1428,6 @@ pub fn render_appearance_tab(
     });
 
     dirty
-}
-
-fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    Frame::NONE
-        .fill(bg)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).strong().color(fg));
-        });
 }
 
 fn unique_id(prefix: &str) -> String {

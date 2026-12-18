@@ -20,6 +20,11 @@ fn main() {
 
     let result = match mode {
         Some("--editor") => editor::run_editor(),
+        Some("--edit-layout") => {
+            let monitor_id = args.get(1).cloned().filter(|s| !s.is_empty() && s != "_");
+            let layout_id = args.get(2).cloned().filter(|s| !s.is_empty() && s != "_");
+            editor::run_on_screen_editor(monitor_id, layout_id)
+        }
         Some("--reopen-editor") => engine::daemon::run_daemon(true),
         Some("--arrange") => {
             if !signal_named_event(EVENT_ARRANGE_NOW) {

@@ -207,18 +207,26 @@ impl SplitNode {
     }
 
     /// Splits leaf at `leaf_index` into two halves along `axis` (bounded by depth and max zones).
+    #[cfg(test)]
     pub fn split_leaf(&mut self, leaf_index: usize, axis: SplitAxis) -> bool {
+        self.split_leaf_at_ratio(leaf_index, axis, 0.5)
+    }
+
+    /// Splits leaf at `leaf_index` along `axis` at a specific `ratio` (e.g. exact cursor click position).
+    pub fn split_leaf_at_ratio(&mut self, leaf_index: usize, axis: SplitAxis, ratio: f32) -> bool {
         if self.leaf_count() >= MAX_ZONES_PER_LAYOUT {
             return false;
         }
         let mut cursor = 0;
-        self.split_leaf_inner(leaf_index, axis, 0, &mut cursor)
+        let clamped_ratio = sanitize_ratio(ratio);
+        self.split_leaf_inner(leaf_index, axis, clamped_ratio, 0, &mut cursor)
     }
 
     fn split_leaf_inner(
         &mut self,
         target: usize,
         axis: SplitAxis,
+        split_ratio: f32,
         depth: usize,
         cursor: &mut usize,
     ) -> bool {
@@ -230,7 +238,7 @@ impl SplitNode {
                     }
                     *self = SplitNode::Split {
                         axis,
-                        ratio: 0.5,
+                        ratio: split_ratio,
                         first: Box::new(SplitNode::Leaf),
                         second: Box::new(SplitNode::Leaf),
                     };
@@ -241,8 +249,8 @@ impl SplitNode {
                 }
             }
             SplitNode::Split { first, second, .. } => {
-                first.split_leaf_inner(target, axis, depth + 1, cursor)
-                    || second.split_leaf_inner(target, axis, depth + 1, cursor)
+                first.split_leaf_inner(target, axis, split_ratio, depth + 1, cursor)
+                    || second.split_leaf_inner(target, axis, split_ratio, depth + 1, cursor)
             }
         }
     }
@@ -381,13 +389,6 @@ impl ZoneLayout {
     #[cfg(test)]
     pub fn compute_screen_rects(&self, work_area: RectI, dpi: u32) -> Vec<RectI> {
         self.compute_screen_rects_ex(work_area, dpi, false)
-    }
-
-    /// Converts a Grid layout into an editable freeform Canvas layout preserving exact zones.
-    pub fn convert_to_canvas(&mut self) {
-        if let LayoutKind::Grid(root) = &self.kind {
-            self.kind = LayoutKind::Canvas(root.to_norm_rects());
-        }
     }
 }
 

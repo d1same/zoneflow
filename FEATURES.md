@@ -14,8 +14,10 @@
 
 ## On-Demand Layout Editor & Settings UI (`ZoneFlow.exe --editor`)
 - **Single-Instance, Zero Idle Memory:** Launches as an on-demand child process (focusing existing window if already open), writes atomically via `MoveFileExW`, signals live daemon hot-reload, and exits back to 0 MB UI RAM.
-- **Visual Multi-Monitor & Zone Editor:** Interactive monitor map, built-in templates, interactive split/merge Grid editor with draggable dividers, freeform Canvas editor, spacing slider + 1-click **No Gap (0 px)** toggle.
-- **In-App GitHub Auto-Updater:** Checks GitHub Releases (`d1same/zoneflow`) over HTTPS via native WinHTTP (strict HTTPS-only redirect policy), verifies `SHA256SUMS.txt` via Windows CNG (`BCryptHash`), performs an atomic in-place binary swap preserving `%LOCALAPPDATA%\ZoneFlow\config.json`, and automatically defers to Microsoft Store when MSIX-packaged.
+- **Simplified Multi-Monitor Layouts Page:** Clean Windows 11-style clipped numbered Display Map paired with clickable display chips (`Display 1 • 2560×1440 (Primary)`, Landscape/Portrait), wrapped template & custom layout cards, spacing slider + 1-click **No Gap (0 px)** toggle, and **Edit on Screen** / **+ New Layout on Screen** launch buttons.
+- **Full-Screen On-Monitor Interactive Grid Editor (`ZoneFlow.exe --edit-layout <monitor_id> [layout_id]`):** Opens a borderless translucent overlay directly on the target monitor's work area. Start from 1 blank zone (or fork any template), toggle **Vertical / Horizontal** split (or hold `Shift`), click anywhere with a live split guide to cut at that exact ratio, drag dividers to resize, click `×` or right-click to remove/merge any zone, hit **Clear** to reset to 1 blank zone, `Ctrl+Z` to undo, and **Save & Apply** to sync live.
+- **Start with Windows & Theme Support:** Native **Start with Windows** toggle in Settings & Tray (`HKCU\...\Run` for standalone EXE; `Windows.ApplicationModel.StartupTask` for MSIX Store builds) plus System/Light/Dark appearance modes.
+- **In-App GitHub Auto-Updater:** Checks GitHub Releases (`d1same/zoneflow`) over HTTPS via native WinHTTP (strict HTTPS-only redirect policy + post-redirect trusted-host check), verifies `SHA256SUMS.txt` via Windows CNG (`BCryptHash`), performs an atomic in-place binary swap preserving `%LOCALAPPDATA%\ZoneFlow\config.json`, and automatically defers to Microsoft Store when MSIX-packaged.
 
 ## Packaging & Distribution (`msix/`, `scripts/`, `.github/workflows/`)
 - `Package.appxmanifest` (`runFullTrust` + `desktop:StartupTask`)

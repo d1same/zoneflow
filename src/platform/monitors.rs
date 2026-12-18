@@ -87,10 +87,19 @@ unsafe extern "system" fn monitor_enum_proc(
         format!("{}_{}x{}", dev_name, bounds.width(), bounds.height())
     };
 
-    let label_base = if !model_name.is_empty() {
-        model_name
+    let trimmed_model = model_name.trim();
+    let is_generic = trimmed_model.is_empty()
+        || trimmed_model.eq_ignore_ascii_case("Generic PnP Monitor")
+        || trimmed_model.eq_ignore_ascii_case("Generic Non-PnP Monitor");
+    let orientation = if bounds.height() > bounds.width() {
+        "Portrait"
     } else {
-        dev_name.trim_start_matches(r"\\.\").to_string()
+        "Landscape"
+    };
+    let label_base = if !is_generic {
+        trimmed_model.to_string()
+    } else {
+        format!("{orientation} Display")
     };
     let primary_tag = if is_primary { " • Primary" } else { "" };
     let friendly_name = format!(

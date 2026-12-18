@@ -118,8 +118,9 @@ pub fn apply_fluent_style(ctx: &egui::Context, p: Palette) {
 
     let mut style = (*ctx.style_of(target_theme)).clone();
     style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(13.0, 7.0);
-    style.spacing.slider_width = 160.0;
+    style.spacing.button_padding = Vec2::new(13.0, 6.0);
+    style.spacing.interact_size = Vec2::new(40.0, 30.0);
+    style.spacing.slider_width = 148.0;
     style.spacing.combo_height = 240.0;
     style.spacing.scroll.bar_width = 6.0;
 
@@ -291,61 +292,263 @@ pub fn control_row(
     });
 }
 
-/// Primary accent CTA button.
+pub const CONTROL_HEIGHT: f32 = 32.0;
+
+/// Primary accent CTA button with exact `CONTROL_HEIGHT` and dead-centered text.
 pub fn primary_button(ui: &mut Ui, label: &str, p: Palette) -> Response {
-    let btn = egui::Button::new(RichText::new(label).strong().size(13.0).color(Color32::WHITE))
-        .fill(p.accent)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(0.0, 32.0));
-    ui.add(btn)
+    primary_button_enabled(ui, true, label, p)
 }
 
-/// Sleek segmented pill control for mutually exclusive options.
+/// Primary accent CTA button supporting disabled state.
+pub fn primary_button_enabled(ui: &mut Ui, enabled: bool, label: &str, p: Palette) -> Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let desired = Vec2::new((galley.size().x + 28.0).max(76.0), CONTROL_HEIGHT);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let resp = if enabled && resp.hovered() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    let fill = if !enabled {
+        p.bg_subtle
+    } else if resp.is_pointer_button_down_on() {
+        p.accent.gamma_multiply(0.84)
+    } else if resp.hovered() {
+        p.accent.gamma_multiply(1.08)
+    } else {
+        p.accent
+    };
+    let fg = if enabled {
+        Color32::WHITE
+    } else {
+        p.text_muted
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    if !enabled {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, p.border),
+            StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        fg,
+    );
+    resp
+}
+
+/// Secondary neutral button with exact `CONTROL_HEIGHT` and dead-centered text.
+pub fn secondary_button(ui: &mut Ui, label: &str, p: Palette) -> Response {
+    secondary_button_ex(ui, true, label, None, p)
+}
+
+/// Secondary neutral button supporting disabled state.
+pub fn secondary_button_enabled(ui: &mut Ui, enabled: bool, label: &str, p: Palette) -> Response {
+    secondary_button_ex(ui, enabled, label, None, p)
+}
+
+/// Full-width secondary button (e.g. sidebar footer) with dead-centered text.
+pub fn secondary_button_full_width(ui: &mut Ui, label: &str, p: Palette) -> Response {
+    secondary_button_ex(ui, true, label, Some(ui.available_width()), p)
+}
+
+fn secondary_button_ex(
+    ui: &mut Ui,
+    enabled: bool,
+    label: &str,
+    fixed_width: Option<f32>,
+    p: Palette,
+) -> Response {
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
+    let w = fixed_width.unwrap_or_else(|| (galley.size().x + 26.0).max(60.0));
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT), sense);
+    let resp = if enabled && resp.hovered() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    let fill = if !enabled {
+        p.bg_subtle.gamma_multiply(0.6)
+    } else if resp.is_pointer_button_down_on() {
+        p.accent_soft
+    } else if resp.hovered() {
+        if p.dark {
+            Color32::from_rgb(40, 49, 68)
+        } else {
+            Color32::from_rgb(227, 233, 244)
+        }
+    } else {
+        p.bg_subtle
+    };
+    let border = if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        p.accent.gamma_multiply(0.75)
+    } else {
+        p.border
+    };
+    let fg = if enabled {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        fg,
+    );
+    resp
+}
+
+/// Compact pill badge that never stretches vertically and always dead-centers its label.
+pub fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
+    let font = FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), fg);
+    let desired = Vec2::new(galley.size().x + 22.0, 24.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), bg);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+}
+
+/// Single-line text input locked to `CONTROL_HEIGHT` with vertically centered text.
+pub fn styled_text_edit<'a>(
+    text: &'a mut String,
+    hint: &'a str,
+    width: f32,
+) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .desired_width(width)
+        .min_size(Vec2::new(width, CONTROL_HEIGHT))
+        .vertical_align(Align::Center)
+        .margin(egui::Margin::symmetric(10, 6))
+}
+
+/// Sleek segmented pill control with exact `CONTROL_HEIGHT`, guaranteed left-to-right order
+/// (even inside right-aligned toolbars), and mathematically centered labels.
 pub fn segmented_control<T: Copy + PartialEq>(
     ui: &mut Ui,
     current: &mut T,
     options: &[(T, &str)],
     p: Palette,
 ) -> bool {
+    if options.is_empty() {
+        return false;
+    }
     let mut changed = false;
-    Frame::NONE
-        .fill(p.bg_subtle)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(egui::Margin::same(3))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.horizontal(|ui| {
-                for &(val, label) in options {
-                    let active = *current == val;
-                    let fill = if active {
-                        p.bg_card
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let txt = if active {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    };
-                    let stroke = if active {
-                        Stroke::new(1.0_f32, p.border)
-                    } else {
-                        Stroke::NONE
-                    };
-                    let btn = egui::Button::new(RichText::new(label).size(12.5).color(txt))
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(0.0, 26.0));
-                    if ui.add(btn).clicked() && !active {
-                        *current = val;
-                        changed = true;
-                    }
-                }
-            });
-        });
+    let font = FontId::proportional(12.5);
+    let pad = 3.0_f32;
+    let gap = 3.0_f32;
+    let seg_h = CONTROL_HEIGHT - pad * 2.0;
+
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(_, label)| {
+            let g = ui
+                .painter()
+                .layout_no_wrap((*label).to_string(), font.clone(), p.text_primary);
+            (g.size().x + 22.0).max(58.0)
+        })
+        .collect();
+
+    let total_w: f32 =
+        pad * 2.0 + widths.iter().sum::<f32>() + gap * (options.len().saturating_sub(1) as f32);
+
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, CONTROL_HEIGHT), Sense::hover());
+    let base_id = ui.make_persistent_id(outer_rect.min.x.to_bits() ^ outer_rect.min.y.to_bits());
+
+    // First run hit-testing for each segment left-to-right, then paint cleanly
+    let mut seg_rects = Vec::with_capacity(options.len());
+    let mut hovered_idx = None;
+    let mut cursor_x = outer_rect.left() + pad;
+
+    for (idx, ((val, _), seg_w)) in options.iter().zip(&widths).enumerate() {
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(cursor_x, outer_rect.top() + pad),
+            Vec2::new(*seg_w, seg_h),
+        );
+        let resp = ui.interact(seg_rect, base_id.with(idx), Sense::click());
+        if resp.hovered() {
+            hovered_idx = Some(idx);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() && *current != *val {
+            *current = *val;
+            changed = true;
+        }
+        seg_rects.push(seg_rect);
+        cursor_x += seg_w + gap;
+    }
+
+    let painter = ui.painter();
+    painter.rect_filled(outer_rect, CornerRadius::same(9), p.bg_subtle);
+    painter.rect_stroke(
+        outer_rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, p.border),
+        StrokeKind::Inside,
+    );
+
+    for (idx, ((val, label), seg_rect)) in options.iter().zip(&seg_rects).enumerate() {
+        let active = *current == *val;
+        let hovered = hovered_idx == Some(idx);
+        if active {
+            painter.rect_filled(*seg_rect, CornerRadius::same(6), p.bg_card);
+            painter.rect_stroke(
+                *seg_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, p.border),
+                StrokeKind::Inside,
+            );
+        } else if hovered {
+            let hover_fill = if p.dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            } else {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 10)
+            };
+            painter.rect_filled(*seg_rect, CornerRadius::same(6), hover_fill);
+        }
+        let txt_col = if active || hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        painter.text(
+            seg_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            font.clone(),
+            txt_col,
+        );
+    }
+
     changed
 }
 
@@ -363,27 +566,46 @@ pub fn color_swatch(ui: &mut Ui, col: Color32, name: &str, selected: bool, p: Pa
     resp.on_hover_text(name).clicked()
 }
 
-/// Draws styled miniature keyboard keycaps (e.g. `Win` `+` `Shift` `+` `~`).
+/// Draws styled miniature keyboard keycaps (e.g. `Win` `+` `Shift` `+` `~`)
+/// with uniform 24px height and centered glyphs.
 pub fn keycaps(ui: &mut Ui, keys: &[&str], p: Palette) {
-    ui.spacing_mut().item_spacing.x = 4.0;
+    let font = FontId::proportional(11.5);
+    let plus_font = FontId::proportional(11.0);
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         for (i, key) in keys.iter().enumerate() {
             if i > 0 {
-                ui.label(RichText::new("+").size(11.0).color(p.text_muted));
+                let (pr, _) = ui.allocate_exact_size(Vec2::new(10.0, 24.0), Sense::hover());
+                ui.painter().text(
+                    pr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "+",
+                    plus_font.clone(),
+                    p.text_muted,
+                );
             }
-            Frame::NONE
-                .fill(p.bg_subtle)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(7, 3))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(*key)
-                            .size(11.5)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                });
+            let g = ui
+                .painter()
+                .layout_no_wrap((*key).to_string(), font.clone(), p.text_primary);
+            let (kr, _) = ui.allocate_exact_size(
+                Vec2::new((g.size().x + 14.0).max(24.0), 24.0),
+                Sense::hover(),
+            );
+            let painter = ui.painter();
+            painter.rect_filled(kr, CornerRadius::same(5), p.bg_subtle);
+            painter.rect_stroke(
+                kr,
+                CornerRadius::same(5),
+                Stroke::new(1.0_f32, p.border),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                kr.center(),
+                egui::Align2::CENTER_CENTER,
+                *key,
+                font.clone(),
+                p.text_primary,
+            );
         }
     });
 }
