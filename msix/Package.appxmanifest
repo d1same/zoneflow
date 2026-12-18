@@ -7,16 +7,15 @@
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   IgnorableNamespaces="uap uap5 rescap desktop">
 
-  <!-- Replace Identity Name and Publisher with your Microsoft Partner Center values before Store upload -->
   <Identity
-    Name="ZoneFlow.WindowZones"
-    Publisher="CN=ZoneFlow"
-    Version="1.0.1.0"
+    Name="Disame.ZoneFlow"
+    Publisher="CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93"
+    Version="1.0.2.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>ZoneFlow</DisplayName>
-    <PublisherDisplayName>ZoneFlow</PublisherDisplayName>
+    <PublisherDisplayName>Disame</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 

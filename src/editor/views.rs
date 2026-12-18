@@ -101,6 +101,7 @@ pub struct EditorUiState {
     pub status_banner: String,
     pub update_status: UpdateUiStatus,
     pub update_rx: Option<Receiver<UpdateWorkerMsg>>,
+    pub close_requested_for_update: bool,
 }
 
 impl EditorUiState {
@@ -136,6 +137,7 @@ impl EditorUiState {
                 UpdateUiStatus::Idle
             },
             update_rx: None,
+            close_requested_for_update: false,
         }
     }
 
@@ -159,6 +161,7 @@ impl EditorUiState {
                 UpdateWorkerMsg::Installed(Ok(msg)) => {
                     self.status_banner = msg.clone();
                     self.update_status = UpdateUiStatus::Done(msg);
+                    self.close_requested_for_update = true;
                 }
                 UpdateWorkerMsg::Installed(Err(e)) => {
                     self.update_status = UpdateUiStatus::Error(e);
@@ -1286,26 +1289,23 @@ pub fn render_appearance_tab(
         );
         hairline(ui, p);
 
-        if packaged {
-            control_row(
-                ui,
-                "Start with Windows",
-                "Managed in Windows Settings -> Apps -> Startup (Microsoft Store app).",
-                p,
-                |ui| {
-                    pill_badge(ui, "Store Managed", p.text_secondary, p.bg_subtle);
-                },
-            );
-        } else if toggle_row(
+        if toggle_row(
             ui,
             "Start with Windows",
-            "Launch ZoneFlow automatically in the system tray when you sign in.",
+            if packaged {
+                "Launch ZoneFlow automatically at sign-in (managed via Windows StartupTask)."
+            } else {
+                "Launch ZoneFlow automatically in the system tray when you sign in."
+            },
             &mut cfg.behavior.launch_at_startup,
             p,
         ) {
             match set_startup_enabled(cfg.behavior.launch_at_startup) {
                 Ok(()) => dirty = true,
-                Err(e) => st.status_banner = format!("Startup update failed: {e}"),
+                Err(e) => {
+                    cfg.behavior.launch_at_startup = crate::platform::startup::is_startup_enabled();
+                    st.status_banner = e;
+                }
             }
         }
         hairline(ui, p);

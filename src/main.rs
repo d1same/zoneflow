@@ -20,6 +20,7 @@ fn main() {
 
     let result = match mode {
         Some("--editor") => editor::run_editor(),
+        Some("--reopen-editor") => engine::daemon::run_daemon(true),
         Some("--arrange") => {
             if !signal_named_event(EVENT_ARRANGE_NOW) {
                 eprintln!("ZoneFlow daemon is not running.");
@@ -42,7 +43,7 @@ fn main() {
             println!("Usage: zoneflow.exe [--editor | --arrange | --restore | --quit]");
             Ok(())
         }
-        _ => engine::daemon::run_daemon(),
+        _ => engine::daemon::run_daemon(false),
     };
 
     if let Err(err) = result {

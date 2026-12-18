@@ -25,7 +25,8 @@ use crate::engine::hotkeys::{HotkeyAction, HotkeyManager};
 use crate::engine::overlay::{OverlayManager, OverlayRenderMode};
 use crate::engine::tray::{
     CMD_ARRANGE_NOW, CMD_OPEN_EDITOR, CMD_PROFILE_BASE, CMD_QUIT, CMD_RESTORE_ZONES,
-    CMD_TOGGLE_PAUSE, CMD_TOGGLE_ZERO_GAP, TrayIcon,
+    CMD_TOGGLE_PAUSE, CMD_TOGGLE_STARTUP, CMD_TOGGLE_ZERO_GAP, TrayIcon, TrayMenuSnapshot,
+    show_context_menu_standalone,
 };
 use crate::model::config::{
     ActivationTrigger, ZoneFlowConfig, default_config_path, load_config, save_config,
@@ -42,6 +43,7 @@ use crate::platform::ipc::{
     EVENT_RESTORE_NOW, NamedEvent, SingleInstanceGuard, signal_named_event,
 };
 use crate::platform::monitors::{enumerate_monitors, monitor_at_point};
+use crate::platform::startup::{is_startup_enabled, set_startup_enabled};
 use crate::platform::window_ops::{
     get_foreground_window, get_window_process_name, get_window_rect, get_window_title,
     is_eligible_window, is_window_alive, list_eligible_windows, restore_unsnapped_size,
@@ -80,7 +82,7 @@ thread_local! {
     static DAEMON: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
 }
 
-pub fn run_daemon() -> Result<(), String> {
+pub fn run_daemon(reopen_editor: bool) -> Result<(), String> {
     let _single_instance = match SingleInstanceGuard::try_acquire()? {
         Some(g) => g,
         None => {
@@ -130,6 +132,14 @@ pub fn run_daemon() -> Result<(), String> {
 
     // Release one-time startup pages so idle Working Set stays tiny
     trim_working_set();
+
+    // After an in-app update swap, briefly wait for the previous Editor to close and reopen the updated UI
+    if reopen_editor {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(550));
+            spawn_editor_process();
+        });
+    }
 
     let wait_handles: [HANDLE; 5] = [
         ev_reload.raw(),
@@ -181,10 +191,43 @@ pub fn spawn_editor_process() {
 
 fn with_daemon<F: FnOnce(&mut DaemonState)>(f: F) {
     DAEMON.with(|cell| {
-        if let Some(d) = cell.borrow_mut().as_mut() {
+        // Use try_borrow_mut so nested Win32 modal loops or re-entrant messages can NEVER abort
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(d) = guard.as_mut()
+        {
             f(d);
         }
     });
+}
+
+fn handle_tray_message(event: u32) {
+    match event {
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+            spawn_editor_process();
+        }
+        WM_RBUTTONUP => {
+            // Take snapshot and DROP the RefCell borrow completely before TrackPopupMenu's nested modal loop
+            let snapshot: Option<TrayMenuSnapshot> = DAEMON.with(|cell| {
+                let guard = cell.try_borrow().ok()?;
+                let d = guard.as_ref()?;
+                Some(TrayMenuSnapshot {
+                    hwnd: d.tray.hwnd(),
+                    profiles: d.config.profiles.clone(),
+                    active_profile_id: d.config.active_profile_id.clone(),
+                    zero_gap_mode: d.config.behavior.zero_gap_mode,
+                    startup_enabled: is_startup_enabled(),
+                    paused: d.config.behavior.paused,
+                })
+            });
+            if let Some(snap) = snapshot {
+                let cmd = show_context_menu_standalone(&snap);
+                if cmd != 0 {
+                    with_daemon(|d| d.execute_tray_command(cmd));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl DaemonState {
@@ -733,41 +776,36 @@ impl DaemonState {
         }
     }
 
-    fn on_tray_event(&mut self, event: u32) {
-        match event {
-            WM_LBUTTONUP | WM_LBUTTONDBLCLK => spawn_editor_process(),
-            WM_RBUTTONUP => {
-                let cmd = self.tray.show_context_menu(
-                    &self.config.profiles,
-                    &self.config.active_profile_id,
-                    self.config.behavior.zero_gap_mode,
-                    self.config.behavior.paused,
-                );
-                match cmd {
-                    CMD_OPEN_EDITOR => spawn_editor_process(),
-                    CMD_ARRANGE_NOW => self.arrange_workspace(),
-                    CMD_RESTORE_ZONES => self.restore_all_zones(),
-                    CMD_TOGGLE_ZERO_GAP => {
-                        self.config.behavior.zero_gap_mode = !self.config.behavior.zero_gap_mode;
-                        let _ = save_config(&self.config_path, &self.config);
-                    }
-                    CMD_TOGGLE_PAUSE => {
-                        self.config.behavior.paused = !self.config.behavior.paused;
-                        if self.config.behavior.paused {
-                            self.cancel_drag();
-                        }
-                        self.tray.update_status(self.config.behavior.paused);
-                        let _ = save_config(&self.config_path, &self.config);
-                    }
-                    CMD_QUIT => unsafe { PostQuitMessage(0) },
-                    c if c >= CMD_PROFILE_BASE => {
-                        let idx = (c - CMD_PROFILE_BASE) as usize;
-                        if let Some(p) = self.config.profiles.get(idx) {
-                            self.config.active_profile_id = p.id.clone();
-                            let _ = save_config(&self.config_path, &self.config);
-                        }
-                    }
-                    _ => {}
+    fn execute_tray_command(&mut self, cmd: u32) {
+        match cmd {
+            CMD_OPEN_EDITOR => spawn_editor_process(),
+            CMD_ARRANGE_NOW => self.arrange_workspace(),
+            CMD_RESTORE_ZONES => self.restore_all_zones(),
+            CMD_TOGGLE_ZERO_GAP => {
+                self.config.behavior.zero_gap_mode = !self.config.behavior.zero_gap_mode;
+                let _ = save_config(&self.config_path, &self.config);
+            }
+            CMD_TOGGLE_STARTUP => {
+                let next = !is_startup_enabled();
+                if set_startup_enabled(next).is_ok() {
+                    self.config.behavior.launch_at_startup = next;
+                    let _ = save_config(&self.config_path, &self.config);
+                }
+            }
+            CMD_TOGGLE_PAUSE => {
+                self.config.behavior.paused = !self.config.behavior.paused;
+                if self.config.behavior.paused {
+                    self.cancel_drag();
+                }
+                self.tray.update_status(self.config.behavior.paused);
+                let _ = save_config(&self.config_path, &self.config);
+            }
+            CMD_QUIT => unsafe { PostQuitMessage(0) },
+            c if c >= CMD_PROFILE_BASE => {
+                let idx = (c - CMD_PROFILE_BASE) as usize;
+                if let Some(p) = self.config.profiles.get(idx) {
+                    self.config.active_profile_id = p.id.clone();
+                    let _ = save_config(&self.config_path, &self.config);
                 }
             }
             _ => {}
@@ -856,7 +894,7 @@ unsafe extern "system" fn daemon_wnd_proc(
             return LRESULT(0);
         }
         WM_APP_TRAY_ICON => {
-            with_daemon(|d| d.on_tray_event(lparam.0 as u32));
+            handle_tray_message(lparam.0 as u32);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -866,4 +904,18 @@ unsafe extern "system" fn daemon_wnd_proc(
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_daemon_never_panics_on_nested_reentrancy() {
+        // Simulate nested Win32 modal callback attempting re-entrant borrow of DAEMON
+        DAEMON.with(|cell| {
+            let _held = cell.borrow_mut();
+            with_daemon(|_| {});
+        });
+    }
 }

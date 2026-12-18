@@ -1,6 +1,6 @@
 [package]
 name = "zoneflow"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "Ultra-lightweight Windows multi-monitor window zone manager"
 authors = ["ZoneFlow"]
@@ -17,6 +17,8 @@ png = "0.18"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.31"
 windows = { version = "0.61", features = [
+    "ApplicationModel",
+    "Foundation",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Direct2D",

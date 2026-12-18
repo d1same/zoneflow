@@ -21,7 +21,7 @@ use crate::platform::ipc::{
     EVENT_CONFIG_RELOAD, SingleInstanceGuard, focus_existing_editor_window, signal_named_event,
 };
 use crate::platform::monitors::enumerate_monitors;
-use crate::platform::startup::{is_packaged_msix, is_unpacked_startup_enabled};
+use crate::platform::startup::is_startup_enabled;
 use crate::platform::updater::CURRENT_VERSION;
 use crate::platform::window_ops::list_eligible_windows;
 
@@ -38,9 +38,7 @@ pub fn run_editor() -> Result<(), String> {
 
     let config_path = default_config_path();
     let mut config = load_config(&config_path);
-    if !is_packaged_msix() {
-        config.behavior.launch_at_startup = is_unpacked_startup_enabled();
-    }
+    config.behavior.launch_at_startup = is_startup_enabled();
     let monitors = enumerate_monitors();
     let running_windows = list_eligible_windows(&config.behavior.excluded_apps);
 
@@ -139,6 +137,10 @@ impl ZoneFlowEditorApp {
 impl eframe::App for ZoneFlowEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ui_state.poll_update_worker();
+        if self.ui_state.close_requested_for_update {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         let dark = resolve_dark(&self.config);
         let palette = Palette::from_config(&self.config, dark);

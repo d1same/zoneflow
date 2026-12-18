@@ -3,11 +3,11 @@
     Builds release ZoneFlow.exe, generates SHA256SUMS.txt, and packages a Microsoft Store-ready MSIX.
 #>
 param(
-    [string]$IdentityName = "ZoneFlow.WindowZones",
-    [string]$Publisher = "CN=ZoneFlow",
-    [string]$PublisherDisplayName = "ZoneFlow",
+    [string]$IdentityName = "Disame.ZoneFlow",
+    [string]$Publisher = "CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93",
+    [string]$PublisherDisplayName = "Disame",
     [string]$DisplayName = "ZoneFlow",
-    [string]$Version = "1.0.1.0",
+    [string]$Version = "1.0.2.0",
     [switch]$DevSign
 )
 
@@ -71,10 +71,10 @@ $escDisplay = [System.Security.SecurityElement]::Escape($DisplayName)
 $escVersion = [System.Security.SecurityElement]::Escape($Version)
 
 $manifestText = Get-Content (Join-Path $root "msix\Package.appxmanifest") -Raw
-$manifestText = $manifestText -replace 'Name="ZoneFlow\.WindowZones"', "Name=`"$escIdentity`""
-$manifestText = $manifestText -replace 'Publisher="CN=ZoneFlow"', "Publisher=`"$escPublisher`""
-$manifestText = $manifestText -replace '<PublisherDisplayName>ZoneFlow</PublisherDisplayName>', "<PublisherDisplayName>$escPubDisplay</PublisherDisplayName>"
-$manifestText = $manifestText -replace '<DisplayName>ZoneFlow</DisplayName>', "<DisplayName>$escDisplay</DisplayName>"
+$manifestText = $manifestText -replace 'Name="[^"]+"(\s+Publisher=)', "Name=`"$escIdentity`"`$1"
+$manifestText = $manifestText -replace 'Publisher="[^"]+"', "Publisher=`"$escPublisher`""
+$manifestText = $manifestText -replace '<PublisherDisplayName>[^<]+</PublisherDisplayName>', "<PublisherDisplayName>$escPubDisplay</PublisherDisplayName>"
+$manifestText = $manifestText -replace '<DisplayName>[^<]+</DisplayName>', "<DisplayName>$escDisplay</DisplayName>"
 $manifestText = $manifestText -replace 'DisplayName="ZoneFlow"', "DisplayName=`"$escDisplay`""
 $manifestText = $manifestText -replace 'Version="\d+\.\d+\.\d+\.\d+"', "Version=`"$escVersion`""
 [System.IO.File]::WriteAllText((Join-Path $stageDir "AppxManifest.xml"), $manifestText, [System.Text.UTF8Encoding]::new($false))

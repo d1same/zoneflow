@@ -317,10 +317,10 @@ pub fn download_and_install_update(info: &UpdateInfo) -> Result<String, String> 
         }
     }
 
-    // Relaunch the updated ZoneFlow daemon automatically (preserves all settings & layouts!)
-    let _ = Command::new(&current_exe).spawn();
+    // Relaunch the updated ZoneFlow daemon and reopen the newly updated Editor automatically!
+    let _ = Command::new(&current_exe).arg("--reopen-editor").spawn();
     Ok(format!(
-        "Updated to v{} cleanly (all layouts & settings preserved). Restarting ZoneFlow...",
+        "Updated to v{} cleanly (all layouts & settings preserved). Relaunching...",
         info.version
     ))
 }
