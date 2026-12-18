@@ -18,7 +18,7 @@ try {
 
     Write-Host "==> [4/4] Reporting binary & package footprint..."
     $exe = Get-Item (Join-Path $root "dist\ZoneFlow.exe")
-    $msix = Get-Item (Join-Path $root "dist\ZoneFlow_1.0.0.0_x64.msix")
+    $msix = Get-ChildItem (Join-Path $root "dist\ZoneFlow_*_x64.msix") | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     Write-Host ("  dist\ZoneFlow.exe : {0:N2} MB" -f ($exe.Length / 1MB))
     Write-Host ("  MSIX package      : {0:N2} MB" -f ($msix.Length / 1MB))
     Write-Host "ALL CHECKS PASSED."

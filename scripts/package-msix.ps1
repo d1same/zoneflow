@@ -5,7 +5,7 @@
 param(
     [string]$IdentityName = "ZoneFlow.WindowZones",
     [string]$Publisher = "CN=ZoneFlow",
-    [string]$Version = "1.0.0.0",
+    [string]$Version = "1.0.1.0",
     [switch]$DevSign
 )
 
@@ -69,7 +69,7 @@ $escVersion = [System.Security.SecurityElement]::Escape($Version)
 $manifestText = Get-Content (Join-Path $root "msix\Package.appxmanifest") -Raw
 $manifestText = $manifestText -replace 'Name="ZoneFlow\.WindowZones"', "Name=`"$escIdentity`""
 $manifestText = $manifestText -replace 'Publisher="CN=ZoneFlow"', "Publisher=`"$escPublisher`""
-$manifestText = $manifestText -replace 'Version="1\.0\.0\.0"', "Version=`"$escVersion`""
+$manifestText = $manifestText -replace 'Version="\d+\.\d+\.\d+\.\d+"', "Version=`"$escVersion`""
 [System.IO.File]::WriteAllText((Join-Path $stageDir "AppxManifest.xml"), $manifestText, [System.Text.UTF8Encoding]::new($false))
 
 if (Test-Path $outMsix) { Remove-Item $outMsix -Force }
