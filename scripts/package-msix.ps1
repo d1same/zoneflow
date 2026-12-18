@@ -76,7 +76,10 @@ $manifestText = $manifestText -replace 'Publisher="[^"]+"', "Publisher=`"$escPub
 $manifestText = $manifestText -replace '<PublisherDisplayName>[^<]+</PublisherDisplayName>', "<PublisherDisplayName>$escPubDisplay</PublisherDisplayName>"
 $manifestText = $manifestText -replace '<DisplayName>[^<]+</DisplayName>', "<DisplayName>$escDisplay</DisplayName>"
 $manifestText = $manifestText -replace 'DisplayName="ZoneFlow"', "DisplayName=`"$escDisplay`""
-$manifestText = $manifestText -replace 'Version="\d+\.\d+\.\d+\.\d+"', "Version=`"$escVersion`""
+$manifestText = $manifestText -replace '\bVersion="\d+\.\d+\.\d+\.\d+"', "Version=`"$escVersion`""
+if ($manifestText -notmatch 'MinVersion="10\.0\.19041\.0"') {
+    throw "Sanity check failed: TargetDeviceFamily MinVersion was corrupted in AppxManifest.xml!"
+}
 [System.IO.File]::WriteAllText((Join-Path $stageDir "AppxManifest.xml"), $manifestText, [System.Text.UTF8Encoding]::new($false))
 
 if (Test-Path $outMsix) { Remove-Item $outMsix -Force }
