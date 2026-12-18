@@ -36,7 +36,7 @@
       <uap:VisualElements
         DisplayName="ZoneFlow"
         Description="Ultra-lightweight multi-monitor window zone manager with Shift+Drag overlays, Top-Edge Quick-Drop bar, Auto-Snap rules, and monitor-aware profiles."
-        BackgroundColor="#10182A"
+        BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png">
