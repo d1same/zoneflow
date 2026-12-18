@@ -14,7 +14,10 @@ fn main() {
         }
         res.set("ProductName", "ZoneFlow");
         res.set("FileDescription", "ZoneFlow Window Zone Manager");
-        res.set("LegalCopyright", "Copyright (c) ZoneFlow");
+        res.set("CompanyName", "Disame");
+        res.set("OriginalFilename", "ZoneFlow.exe");
+        res.set("InternalName", "ZoneFlow");
+        res.set("LegalCopyright", "Copyright (c) Disame");
         if let Err(e) = res.compile() {
             println!("cargo:warning=winres compile skipped: {e}");
         }

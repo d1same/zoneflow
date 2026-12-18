@@ -47,10 +47,24 @@ Write-Host "==> Ensuring Microsoft Store MSIX assets are up to date..."
 
 Write-Host "==> Building release binary (cargo build --release)..."
 Push-Location $root
+$prevRustFlags = $env:RUSTFLAGS
 try {
+    $remapArgs = @("--remap-path-prefix=$root=/zoneflow")
+    if ($env:CARGO_HOME) { $remapArgs += "--remap-path-prefix=$($env:CARGO_HOME)=/cargo" }
+    if ($env:USERPROFILE) {
+        $remapArgs += "--remap-path-prefix=$(Join-Path $env:USERPROFILE '.cargo')=/cargo"
+        $remapArgs += "--remap-path-prefix=$($env:USERPROFILE)=/user"
+    }
+    $remapStr = $remapArgs -join " "
+    $env:RUSTFLAGS = if ($prevRustFlags) { "$prevRustFlags $remapStr" } else { $remapStr }
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
 } finally {
+    if ($null -eq $prevRustFlags) {
+        Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:RUSTFLAGS = $prevRustFlags
+    }
     Pop-Location
 }
 
