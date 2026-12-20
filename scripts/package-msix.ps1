@@ -7,7 +7,7 @@ param(
     [string]$Publisher = "CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93",
     [string]$PublisherDisplayName = "Disame",
     [string]$DisplayName = "ZoneFlow",
-    [string]$Version = "1.0.3.0",
+    [string]$Version = "1.0.4.0",
     [switch]$DevSign
 )
 

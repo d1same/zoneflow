@@ -16,7 +16,7 @@ use crate::editor::theme::{
 };
 use crate::model::config::{ZoneFlowConfig, default_config_path, load_config, save_config};
 use crate::model::geometry::{MonitorInfo, NormRect, RectI};
-use crate::model::layout::{LayoutKind, SplitAxis, SplitNode, ZoneLayout};
+use crate::model::layout::{LayoutKind, SplitAxis, SplitDivider, SplitNode, ZoneLayout};
 use crate::platform::ipc::{EVENT_CONFIG_RELOAD, signal_named_event};
 use crate::platform::monitors::enumerate_monitors;
 
@@ -104,14 +104,58 @@ pub fn run_on_screen_editor(
                 editing_existing_id,
                 split_axis: SplitAxis::Vertical,
                 undo_stack: Vec::new(),
-                dragging_divider: None,
+                dragging_dividers: Vec::new(),
                 dragging_canvas_move: None,
                 dragging_canvas_resize: None,
+                consumed_press_for_drag: false,
                 positioned_physically: false,
             }))
         }),
     )
     .map_err(|e| format!("Failed to launch on-screen editor: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CanvasResizeEdge {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl CanvasResizeEdge {
+    fn any(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+
+    fn is_single_edge(self) -> bool {
+        (self.left as u8 + self.right as u8 + self.top as u8 + self.bottom as u8) == 1
+    }
+
+    fn cursor_icon(self) -> egui::CursorIcon {
+        match (self.left, self.right, self.top, self.bottom) {
+            (true, false, true, false) | (false, true, false, true) => {
+                egui::CursorIcon::ResizeNwSe
+            }
+            (false, true, true, false) | (true, false, false, true) => {
+                egui::CursorIcon::ResizeNeSw
+            }
+            (true, false, false, false) | (false, true, false, false) => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            (false, false, true, false) | (false, false, false, true) => {
+                egui::CursorIcon::ResizeVertical
+            }
+            _ => egui::CursorIcon::Grabbing,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CanvasDragResize {
+    primary_idx: usize,
+    primary_edge: CanvasResizeEdge,
+    linked: Vec<(usize, CanvasResizeEdge)>,
 }
 
 struct OnScreenEditorApp {
@@ -122,9 +166,10 @@ struct OnScreenEditorApp {
     editing_existing_id: Option<String>,
     split_axis: SplitAxis,
     undo_stack: Vec<LayoutKind>,
-    dragging_divider: Option<Vec<bool>>,
+    dragging_dividers: Vec<Vec<bool>>,
     dragging_canvas_move: Option<(usize, Vec2)>,
-    dragging_canvas_resize: Option<usize>,
+    dragging_canvas_resize: Option<CanvasDragResize>,
+    consumed_press_for_drag: bool,
     positioned_physically: bool,
 }
 
@@ -212,7 +257,7 @@ impl eframe::App for OnScreenEditorApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_rgba_unmultiplied(8, 12, 22, 168)))
             .show(ctx, |ui| {
-                let response = ui.allocate_rect(screen_rect, Sense::click_and_drag());
+                let _bg_resp = ui.allocate_rect(screen_rect, Sense::click_and_drag());
                 let painter = ui.painter();
 
                 let zero_gap = self.config.behavior.zero_gap_mode || self.layout.spacing == 0;
@@ -224,13 +269,29 @@ impl eframe::App for OnScreenEditorApp {
                 let half_gap = gap_px * 0.5;
                 let outer_area = screen_rect.shrink(half_gap);
 
-                let pixel_rects = self.layout.compute_screen_rects_ex(
-                    self.monitor.work_area,
-                    self.monitor.dpi,
-                    self.config.behavior.zero_gap_mode,
-                );
-                let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-                let shift_held = ui.input(|i| i.modifiers.shift);
+                // Read direct pointer state so divider grabs fire immediately on mouse-down (0ms latency)
+                // instead of waiting for egui's drag threshold (which previously moved past the divider!).
+                let (
+                    pointer_pos,
+                    press_origin,
+                    primary_pressed,
+                    primary_down,
+                    primary_released,
+                    secondary_clicked,
+                    shift_held,
+                    alt_held,
+                ) = ctx.input(|i| {
+                    (
+                        i.pointer.latest_pos(),
+                        i.pointer.press_origin(),
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.primary_released(),
+                        i.pointer.secondary_clicked(),
+                        i.modifiers.shift,
+                        i.modifiers.alt,
+                    )
+                });
                 let effective_axis = if shift_held {
                     match self.split_axis {
                         SplitAxis::Vertical => SplitAxis::Horizontal,
@@ -248,9 +309,10 @@ impl eframe::App for OnScreenEditorApp {
                 );
                 let pointer_over_toolbar =
                     pointer_pos.is_some_and(|pt| toolbar_rect.expand(8.0).contains(pt));
+                let toolbar_has_focus = ctx.wants_keyboard_input();
 
-                if !response.dragged() {
-                    self.dragging_divider = None;
+                if !primary_down {
+                    self.dragging_dividers.clear();
                     self.dragging_canvas_move = None;
                     self.dragging_canvas_resize = None;
                 }
@@ -259,45 +321,54 @@ impl eframe::App for OnScreenEditorApp {
                     LayoutKind::Grid(root) => {
                         let dividers = root.dividers();
 
-                        // Check divider drag start
-                        if response.drag_started()
+                        // 1a. Grab divider (and aligned collinear dividers across 2x2 / 4-zone grids
+                        // unless Alt is held to move a single segment!) IMMEDIATELY on mouse-down
+                        if primary_pressed
                             && !pointer_over_toolbar
-                            && let Some(pos) = response.interact_pointer_pos()
+                            && !toolbar_has_focus
+                            && let Some(pos) = pointer_pos
+                            && let Some(div_idx) = find_closest_divider(outer_area, &dividers, pos)
                         {
-                            for div in &dividers {
-                                let hit =
-                                    divider_hit_rect(outer_area, div.parent_rect, div.axis, div.ratio);
-                                if hit.contains(pos) {
-                                    self.push_undo();
-                                    self.dragging_divider = Some(div.path.clone());
-                                    break;
-                                }
-                            }
+                            let paths =
+                                collect_linked_divider_paths(&dividers, div_idx, !alt_held);
+                            self.push_undo();
+                            self.dragging_dividers = paths;
+                            self.consumed_press_for_drag = true;
                         }
 
-                        // Apply active divider drag
-                        if response.dragged()
-                            && let (Some(path), Some(pos)) = (
-                                self.dragging_divider.clone(),
-                                response.interact_pointer_pos(),
-                            )
-                            && let Some(div) = dividers.iter().find(|d| d.path == path)
+                        // 1b. Continuously resize all grabbed dividers while left mouse button stays down
+                        if primary_down
+                            && !self.dragging_dividers.is_empty()
+                            && let Some(pos) = pointer_pos
                         {
-                            let parent_px = norm_to_rect(outer_area, div.parent_rect);
-                            let new_ratio = match div.axis {
-                                SplitAxis::Vertical => {
-                                    ((pos.x - parent_px.left()) / parent_px.width().max(1.0))
-                                        .clamp(0.10, 0.90)
-                                }
-                                SplitAxis::Horizontal => {
-                                    ((pos.y - parent_px.top()) / parent_px.height().max(1.0))
-                                        .clamp(0.10, 0.90)
-                                }
-                            };
-                            let snapped = (new_ratio * 200.0).round() / 200.0;
+                            let updates: Vec<(Vec<bool>, f32)> = self
+                                .dragging_dividers
+                                .iter()
+                                .filter_map(|path| {
+                                    let div = dividers.iter().find(|d| d.path == *path)?;
+                                    let parent_px = norm_to_rect(outer_area, div.parent_rect);
+                                    let new_ratio = match div.axis {
+                                        SplitAxis::Vertical => {
+                                            ((pos.x - parent_px.left())
+                                                / parent_px.width().max(1.0))
+                                            .clamp(0.10, 0.90)
+                                        }
+                                        SplitAxis::Horizontal => {
+                                            ((pos.y - parent_px.top())
+                                                / parent_px.height().max(1.0))
+                                            .clamp(0.10, 0.90)
+                                        }
+                                    };
+                                    let snapped = (new_ratio * 200.0).round() / 200.0;
+                                    Some((path.clone(), snapped))
+                                })
+                                .collect();
                             if let LayoutKind::Grid(r_mut) = &mut self.layout.kind {
-                                r_mut.set_divider_ratio(&path, snapped);
+                                for (path, snapped) in updates {
+                                    r_mut.set_divider_ratio(&path, snapped);
+                                }
                             }
+                            ctx.request_repaint();
                         }
 
                         let fresh_zones = match &self.layout.kind {
@@ -309,21 +380,26 @@ impl eframe::App for OnScreenEditorApp {
                             _ => Vec::new(),
                         };
 
-                        let hovering_divider = !pointer_over_toolbar
-                            && pointer_pos.is_some_and(|pt| {
-                                fresh_dividers.iter().any(|d| {
-                                    divider_hit_rect(outer_area, d.parent_rect, d.axis, d.ratio)
-                                        .contains(pt)
-                                })
-                            });
+                        let hovered_divider_idx = if !pointer_over_toolbar {
+                            pointer_pos.and_then(|pt| {
+                                find_closest_divider(outer_area, &fresh_dividers, pt)
+                            })
+                        } else {
+                            None
+                        };
+                        let hovered_paths: Vec<Vec<bool>> = hovered_divider_idx
+                            .map(|idx| collect_linked_divider_paths(&fresh_dividers, idx, !alt_held))
+                            .unwrap_or_default();
+                        let hovering_divider = hovered_divider_idx.is_some();
 
-                        // Handle click: either delete-badge `×` click or split right at cursor!
+                        // 1c. Handle click-to-split or remove (suppressed whenever press grabbed a divider)
                         let mut merge_idx: Option<usize> = None;
                         let mut split_req: Option<(usize, SplitAxis, f32)> = None;
 
-                        if response.secondary_clicked()
+                        if secondary_clicked
                             && !pointer_over_toolbar
-                            && let Some(pos) = response.interact_pointer_pos()
+                            && self.dragging_dividers.is_empty()
+                            && let Some(pos) = pointer_pos
                             && fresh_zones.len() > 1
                         {
                             for (idx, nr) in fresh_zones.iter().enumerate() {
@@ -332,33 +408,49 @@ impl eframe::App for OnScreenEditorApp {
                                     break;
                                 }
                             }
-                        } else if response.clicked()
-                            && !pointer_over_toolbar
-                            && !hovering_divider
-                            && let Some(pos) = response.interact_pointer_pos()
-                        {
-                            for (idx, nr) in fresh_zones.iter().enumerate() {
-                                let z_rect = norm_to_rect(outer_area, *nr).shrink(half_gap);
-                                if z_rect.contains(pos) {
-                                    // Check top-right close circle first
-                                    let close_center = close_badge_center(z_rect);
-                                    if fresh_zones.len() > 1 && close_center.distance(pos) <= 16.0 {
-                                        merge_idx = Some(idx);
-                                    } else {
-                                        let axis = effective_axis;
-                                        let ratio = match axis {
-                                            SplitAxis::Vertical => {
-                                                ((pos.x - z_rect.left()) / z_rect.width().max(1.0))
+                        } else if primary_released {
+                            let was_drag = self.consumed_press_for_drag;
+                            self.consumed_press_for_drag = false;
+                            let small_move = match (press_origin, pointer_pos) {
+                                (Some(orig), Some(cur)) => orig.distance(cur) <= 12.0,
+                                _ => true,
+                            };
+                            let started_in_toolbar =
+                                press_origin.is_some_and(|pt| toolbar_rect.expand(8.0).contains(pt));
+
+                            if !was_drag
+                                && small_move
+                                && !pointer_over_toolbar
+                                && !started_in_toolbar
+                                && !hovering_divider
+                                && let Some(pos) = pointer_pos
+                            {
+                                for (idx, nr) in fresh_zones.iter().enumerate() {
+                                    let z_rect = norm_to_rect(outer_area, *nr).shrink(half_gap);
+                                    if z_rect.contains(pos) {
+                                        let close_center = close_badge_center(z_rect);
+                                        if fresh_zones.len() > 1
+                                            && close_center.distance(pos) <= 18.0
+                                        {
+                                            merge_idx = Some(idx);
+                                        } else {
+                                            let axis = effective_axis;
+                                            let ratio = match axis {
+                                                SplitAxis::Vertical => {
+                                                    ((pos.x - z_rect.left())
+                                                        / z_rect.width().max(1.0))
                                                     .clamp(0.15, 0.85)
-                                            }
-                                            SplitAxis::Horizontal => {
-                                                ((pos.y - z_rect.top()) / z_rect.height().max(1.0))
+                                                }
+                                                SplitAxis::Horizontal => {
+                                                    ((pos.y - z_rect.top())
+                                                        / z_rect.height().max(1.0))
                                                     .clamp(0.15, 0.85)
-                                            }
-                                        };
-                                        split_req = Some((idx, axis, ratio));
+                                                }
+                                            };
+                                            split_req = Some((idx, axis, ratio));
+                                        }
+                                        break;
                                     }
-                                    break;
                                 }
                             }
                         }
@@ -375,7 +467,12 @@ impl eframe::App for OnScreenEditorApp {
                             }
                         }
 
-                        // Re-read final zones & dividers for painting
+                        // Re-read final zones, dividers, and live pixel rects AFTER drag/split updates!
+                        let pixel_rects = self.layout.compute_screen_rects_ex(
+                            self.monitor.work_area,
+                            self.monitor.dpi,
+                            self.config.behavior.zero_gap_mode,
+                        );
                         let draw_zones = match &self.layout.kind {
                             LayoutKind::Grid(r) => r.to_norm_rects(),
                             _ => Vec::new(),
@@ -393,51 +490,121 @@ impl eframe::App for OnScreenEditorApp {
                             half_gap,
                             pointer_pos,
                             pointer_over_toolbar,
-                            hovering_divider || self.dragging_divider.is_some(),
+                            hovering_divider || !self.dragging_dividers.is_empty(),
                             effective_axis == SplitAxis::Horizontal,
                             p,
                             false,
                         );
 
-                        // Draw interactive divider handles
+                        // Draw unmistakable interactive divider seams + grip handles
+                        let primary_drag_path = self.dragging_dividers.first();
                         for div in &draw_dividers {
                             let hit =
                                 divider_hit_rect(outer_area, div.parent_rect, div.axis, div.ratio);
-                            let is_drag =
-                                self.dragging_divider.as_deref() == Some(div.path.as_slice());
-                            let is_hov =
-                                !pointer_over_toolbar && pointer_pos.is_some_and(|pt| hit.contains(pt));
+                            let is_drag = self.dragging_dividers.iter().any(|dp| dp == &div.path);
+                            let is_primary_drag = primary_drag_path == Some(&div.path);
+                            let is_hov = self.dragging_dividers.is_empty()
+                                && hovered_paths.iter().any(|hp| hp == &div.path);
+
                             if is_hov || is_drag {
                                 ctx.set_cursor_icon(match div.axis {
                                     SplitAxis::Vertical => egui::CursorIcon::ResizeHorizontal,
                                     SplitAxis::Horizontal => egui::CursorIcon::ResizeVertical,
                                 });
+                                // Highlight entire resizable seam so user sees exactly what moves
+                                let seam_stroke = Stroke::new(
+                                    if is_drag { 3.5_f32 } else { 2.5_f32 },
+                                    p.accent,
+                                );
+                                match div.axis {
+                                    SplitAxis::Vertical => {
+                                        let cx = hit.center().x;
+                                        painter.line_segment(
+                                            [
+                                                Pos2::new(cx, hit.top() + 4.0),
+                                                Pos2::new(cx, hit.bottom() - 4.0),
+                                            ],
+                                            seam_stroke,
+                                        );
+                                    }
+                                    SplitAxis::Horizontal => {
+                                        let cy = hit.center().y;
+                                        painter.line_segment(
+                                            [
+                                                Pos2::new(hit.left() + 4.0, cy),
+                                                Pos2::new(hit.right() - 4.0, cy),
+                                            ],
+                                            seam_stroke,
+                                        );
+                                    }
+                                }
                             }
+
                             let col = if is_drag {
                                 p.accent
                             } else if is_hov {
                                 Color32::WHITE
                             } else {
-                                Color32::from_rgba_unmultiplied(210, 224, 246, 170)
+                                Color32::from_rgba_unmultiplied(214, 226, 246, 210)
                             };
                             let grip = match div.axis {
                                 SplitAxis::Vertical => Rect::from_center_size(
                                     hit.center(),
-                                    Vec2::new(if is_hov || is_drag { 8.0 } else { 5.0 }, 56.0),
+                                    Vec2::new(if is_hov || is_drag { 10.0 } else { 6.0 }, 70.0),
                                 ),
                                 SplitAxis::Horizontal => Rect::from_center_size(
                                     hit.center(),
-                                    Vec2::new(56.0, if is_hov || is_drag { 8.0 } else { 5.0 }),
+                                    Vec2::new(70.0, if is_hov || is_drag { 10.0 } else { 6.0 }),
                                 ),
                             };
-                            painter.rect_filled(grip, CornerRadius::same(4), col);
+                            painter.rect_filled(grip, CornerRadius::same(5), col);
+                            painter.rect_stroke(
+                                grip,
+                                CornerRadius::same(5),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(12, 18, 30, 190)),
+                                StrokeKind::Outside,
+                            );
+
+                            // Live percentage badge on the primary dragged divider
+                            if is_primary_drag {
+                                let pct_a = (div.ratio * 100.0).round() as i32;
+                                let pct_b = 100 - pct_a;
+                                let badge_txt = format!("{pct_a}%  |  {pct_b}%");
+                                let badge_pos = match div.axis {
+                                    SplitAxis::Vertical => {
+                                        Pos2::new(hit.center().x, hit.center().y - 52.0)
+                                    }
+                                    SplitAxis::Horizontal => {
+                                        Pos2::new(hit.center().x, hit.center().y - 26.0)
+                                    }
+                                };
+                                let badge_r = Rect::from_center_size(badge_pos, Vec2::new(92.0, 26.0));
+                                painter.rect_filled(
+                                    badge_r,
+                                    CornerRadius::same(8),
+                                    Color32::from_rgba_unmultiplied(12, 18, 30, 240),
+                                );
+                                painter.rect_stroke(
+                                    badge_r,
+                                    CornerRadius::same(8),
+                                    Stroke::new(1.2_f32, p.accent),
+                                    StrokeKind::Inside,
+                                );
+                                painter.text(
+                                    badge_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    badge_txt,
+                                    FontId::proportional(12.0),
+                                    Color32::WHITE,
+                                );
+                            }
                         }
                     }
                     LayoutKind::Canvas(rects) => {
-                        if response.secondary_clicked()
+                        if secondary_clicked
                             && !pointer_over_toolbar
                             && rects.len() > 1
-                            && let Some(pos) = response.interact_pointer_pos()
+                            && let Some(pos) = pointer_pos
                             && let Some((idx, _)) = rects
                                 .iter()
                                 .enumerate()
@@ -450,20 +617,49 @@ impl eframe::App for OnScreenEditorApp {
                             *rects = next;
                         }
 
-                        if response.drag_started()
+                        // Hover cursor feedback on Canvas edges/corners
+                        if !pointer_over_toolbar
+                            && self.dragging_canvas_resize.is_none()
+                            && self.dragging_canvas_move.is_none()
+                            && let Some(pos) = pointer_pos
+                        {
+                            for nr in rects.iter().rev() {
+                                let r = norm_to_rect(outer_area, *nr).shrink(half_gap);
+                                let edge = hit_test_canvas_edge(r, pos);
+                                if edge.any() {
+                                    ctx.set_cursor_icon(edge.cursor_icon());
+                                    break;
+                                }
+                                if r.contains(pos) {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Immediate press capture for Canvas edge/corner resize (with linked shared seams!) OR body move
+                        if primary_pressed
                             && !pointer_over_toolbar
-                            && let Some(pos) = response.interact_pointer_pos()
+                            && !toolbar_has_focus
+                            && let Some(pos) = pointer_pos
                         {
                             let mut started = false;
-                            for (idx, nr) in rects.iter().enumerate() {
+                            for (idx, nr) in rects.iter().enumerate().rev() {
                                 let r = norm_to_rect(outer_area, *nr).shrink(half_gap);
-                                let handle = Rect::from_min_max(
-                                    Pos2::new(r.right() - 24.0, r.bottom() - 24.0),
-                                    r.max,
-                                );
-                                if handle.contains(pos) {
+                                let edge = hit_test_canvas_edge(r, pos);
+                                if edge.any() {
+                                    let linked = if !alt_held && edge.is_single_edge() {
+                                        find_linked_canvas_edges(rects, idx, edge)
+                                    } else {
+                                        Vec::new()
+                                    };
                                     self.undo_stack.push(LayoutKind::Canvas(rects.clone()));
-                                    self.dragging_canvas_resize = Some(idx);
+                                    self.dragging_canvas_resize = Some(CanvasDragResize {
+                                        primary_idx: idx,
+                                        primary_edge: edge,
+                                        linked,
+                                    });
+                                    self.consumed_press_for_drag = true;
                                     started = true;
                                     break;
                                 }
@@ -478,34 +674,55 @@ impl eframe::App for OnScreenEditorApp {
                                 self.undo_stack.push(LayoutKind::Canvas(rects.clone()));
                                 let r = norm_to_rect(outer_area, *nr);
                                 self.dragging_canvas_move = Some((idx, pos - r.min));
+                                self.consumed_press_for_drag = true;
                             }
                         }
 
-                        if response.dragged()
-                            && let Some(pos) = response.interact_pointer_pos()
-                        {
-                            if let Some(idx) = self.dragging_canvas_resize {
-                                if let Some(nr) = rects.get_mut(idx) {
-                                    nr.w = ((pos.x - outer_area.left()) / outer_area.width() - nr.x)
-                                        .clamp(0.08, 1.0 - nr.x);
-                                    nr.h = ((pos.y - outer_area.top()) / outer_area.height() - nr.y)
-                                        .clamp(0.08, 1.0 - nr.y);
+                        if primary_down && let Some(pos) = pointer_pos {
+                            if let Some(drag) = self.dragging_canvas_resize.clone() {
+                                ctx.set_cursor_icon(drag.primary_edge.cursor_icon());
+                                let nx = ((pos.x - outer_area.left()) / outer_area.width().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let ny = ((pos.y - outer_area.top()) / outer_area.height().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                apply_canvas_edge_resize(
+                                    rects,
+                                    drag.primary_idx,
+                                    drag.primary_edge,
+                                    nx,
+                                    ny,
+                                );
+                                for (l_idx, l_edge) in drag.linked {
+                                    apply_canvas_edge_resize(rects, l_idx, l_edge, nx, ny);
                                 }
+                                ctx.request_repaint();
                             } else if let Some((idx, grab)) = self.dragging_canvas_move
                                 && let Some(nr) = rects.get_mut(idx)
                             {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                                 let new_min = pos - grab;
-                                nr.x = ((new_min.x - outer_area.left()) / outer_area.width())
+                                nr.x = ((new_min.x - outer_area.left()) / outer_area.width().max(1.0))
                                     .clamp(0.0, 1.0 - nr.w);
-                                nr.y = ((new_min.y - outer_area.top()) / outer_area.height())
+                                nr.y = ((new_min.y - outer_area.top()) / outer_area.height().max(1.0))
                                     .clamp(0.0, 1.0 - nr.h);
+                                ctx.request_repaint();
                             }
                         }
 
+                        if primary_released {
+                            self.consumed_press_for_drag = false;
+                        }
+
+                        let draw_rects = rects.clone();
+                        let pixel_rects = self.layout.compute_screen_rects_ex(
+                            self.monitor.work_area,
+                            self.monitor.dpi,
+                            self.config.behavior.zero_gap_mode,
+                        );
                         draw_fullscreen_zones(
                             painter,
                             outer_area,
-                            rects,
+                            &draw_rects,
                             &pixel_rects,
                             half_gap,
                             pointer_pos,
@@ -515,6 +732,56 @@ impl eframe::App for OnScreenEditorApp {
                             p,
                             true,
                         );
+
+                        // Highlight active or hovered Canvas edge/shared seam so users see resize handles immediately
+                        let active_edges: Vec<(usize, CanvasResizeEdge)> =
+                            if let Some(drag) = &self.dragging_canvas_resize {
+                                let mut v = vec![(drag.primary_idx, drag.primary_edge)];
+                                v.extend(drag.linked.iter().copied());
+                                v
+                            } else if !pointer_over_toolbar
+                                && self.dragging_canvas_move.is_none()
+                                && let Some(pos) = pointer_pos
+                            {
+                                let mut v = Vec::new();
+                                for (idx, nr) in draw_rects.iter().enumerate().rev() {
+                                    let r = norm_to_rect(outer_area, *nr).shrink(half_gap);
+                                    let edge = hit_test_canvas_edge(r, pos);
+                                    if edge.any() {
+                                        v.push((idx, edge));
+                                        if !alt_held && edge.is_single_edge() {
+                                            v.extend(find_linked_canvas_edges(
+                                                &draw_rects,
+                                                idx,
+                                                edge,
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                                v
+                            } else {
+                                Vec::new()
+                            };
+
+                        for (idx, edge) in active_edges {
+                            if let Some(nr) = draw_rects.get(idx) {
+                                let r = norm_to_rect(outer_area, *nr).shrink(half_gap);
+                                let stroke = Stroke::new(3.5_f32, p.accent);
+                                if edge.left {
+                                    painter.line_segment([r.left_top(), r.left_bottom()], stroke);
+                                }
+                                if edge.right {
+                                    painter.line_segment([r.right_top(), r.right_bottom()], stroke);
+                                }
+                                if edge.top {
+                                    painter.line_segment([r.left_top(), r.right_top()], stroke);
+                                }
+                                if edge.bottom {
+                                    painter.line_segment([r.left_bottom(), r.right_bottom()], stroke);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -611,10 +878,10 @@ impl eframe::App for OnScreenEditorApp {
         // 3. Subtle floating 1-line helper hint at bottom-center
         let hint_text = match self.layout.kind {
             LayoutKind::Grid(_) => {
-                "Click to split  |  Toggle Vertical/Horizontal (or hold Shift)  |  Drag dividers to resize  |  Click × or right-click to remove a zone  |  Clear resets to 1 zone"
+                "Click to split (Shift flips axis)  |  Drag lines between zones to resize (Alt = single segment)  |  Click × or right-click to remove  |  Clear resets to 1 zone"
             }
             LayoutKind::Canvas(_) => {
-                "Drag a zone to move  |  Drag bottom-right corner to resize  |  Right-click to remove  |  Esc to cancel"
+                "Drag edges or shared lines between zones to resize (Alt = single edge)  |  Drag corners or body to move  |  Right-click to remove"
             }
         };
         let hint_w = (screen_rect.width() - 60.0).min(880.0);
@@ -793,17 +1060,161 @@ fn norm_to_rect(outer: Rect, nr: NormRect) -> Rect {
     )
 }
 
+const DIVIDER_HIT_HALF_WIDTH: f32 = 18.0;
+
 fn divider_hit_rect(outer: Rect, parent: NormRect, axis: SplitAxis, ratio: f32) -> Rect {
     let p = norm_to_rect(outer, parent);
     match axis {
         SplitAxis::Vertical => {
             let x = p.left() + p.width() * ratio;
-            Rect::from_min_max(Pos2::new(x - 10.0, p.top()), Pos2::new(x + 10.0, p.bottom()))
+            Rect::from_min_max(
+                Pos2::new(x - DIVIDER_HIT_HALF_WIDTH, p.top()),
+                Pos2::new(x + DIVIDER_HIT_HALF_WIDTH, p.bottom()),
+            )
         }
         SplitAxis::Horizontal => {
             let y = p.top() + p.height() * ratio;
-            Rect::from_min_max(Pos2::new(p.left(), y - 10.0), Pos2::new(p.right(), y + 10.0))
+            Rect::from_min_max(
+                Pos2::new(p.left(), y - DIVIDER_HIT_HALF_WIDTH),
+                Pos2::new(p.right(), y + DIVIDER_HIT_HALF_WIDTH),
+            )
         }
+    }
+}
+
+fn find_closest_divider(
+    outer: Rect,
+    dividers: &[SplitDivider],
+    pos: Pos2,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, div) in dividers.iter().enumerate() {
+        let hit = divider_hit_rect(outer, div.parent_rect, div.axis, div.ratio);
+        if hit.contains(pos) {
+            let p = norm_to_rect(outer, div.parent_rect);
+            let dist = match div.axis {
+                SplitAxis::Vertical => (pos.x - (p.left() + p.width() * div.ratio)).abs(),
+                SplitAxis::Horizontal => (pos.y - (p.top() + p.height() * div.ratio)).abs(),
+            };
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((idx, dist));
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn divider_world_coord(div: &SplitDivider) -> f32 {
+    match div.axis {
+        SplitAxis::Vertical => div.parent_rect.x + div.parent_rect.w * div.ratio,
+        SplitAxis::Horizontal => div.parent_rect.y + div.parent_rect.h * div.ratio,
+    }
+}
+
+/// Collects the grabbed divider plus any collinear aligned sibling dividers (e.g., left & right
+/// horizontal bars in a 2x2 Grid) when `link_aligned` is true so users can resize 4+ sections in one drag.
+fn collect_linked_divider_paths(
+    dividers: &[SplitDivider],
+    target_idx: usize,
+    link_aligned: bool,
+) -> Vec<Vec<bool>> {
+    let Some(target) = dividers.get(target_idx) else {
+        return Vec::new();
+    };
+    let mut paths = vec![target.path.clone()];
+    if !link_aligned {
+        return paths;
+    }
+    let target_coord = divider_world_coord(target);
+    for (idx, div) in dividers.iter().enumerate() {
+        if idx != target_idx
+            && div.axis == target.axis
+            && (divider_world_coord(div) - target_coord).abs() <= 0.015
+        {
+            paths.push(div.path.clone());
+        }
+    }
+    paths
+}
+
+/// Finds adjacent touching Canvas zone edges along the same shared seam so dragging between
+/// two Canvas zones resizes both together (while corners or Alt resize a single zone).
+fn find_linked_canvas_edges(
+    rects: &[NormRect],
+    primary_idx: usize,
+    edge: CanvasResizeEdge,
+) -> Vec<(usize, CanvasResizeEdge)> {
+    let Some(a) = rects.get(primary_idx) else {
+        return Vec::new();
+    };
+    let tol = 0.045_f32;
+    let mut linked = Vec::new();
+    for (idx, b) in rects.iter().enumerate() {
+        if idx == primary_idx {
+            continue;
+        }
+        let y_overlap = a.y.max(b.y) < (a.y + a.h).min(b.y + b.h) - 0.01;
+        let x_overlap = a.x.max(b.x) < (a.x + a.w).min(b.x + b.w) - 0.01;
+
+        if edge.right && y_overlap && ((a.x + a.w) - b.x).abs() <= tol {
+            linked.push((idx, CanvasResizeEdge { left: true, right: false, top: false, bottom: false }));
+        } else if edge.left && y_overlap && (a.x - (b.x + b.w)).abs() <= tol {
+            linked.push((idx, CanvasResizeEdge { left: false, right: true, top: false, bottom: false }));
+        } else if edge.bottom && x_overlap && ((a.y + a.h) - b.y).abs() <= tol {
+            linked.push((idx, CanvasResizeEdge { left: false, right: false, top: true, bottom: false }));
+        } else if edge.top && x_overlap && (a.y - (b.y + b.h)).abs() <= tol {
+            linked.push((idx, CanvasResizeEdge { left: false, right: false, top: false, bottom: true }));
+        }
+    }
+    linked
+}
+
+fn apply_canvas_edge_resize(
+    rects: &mut [NormRect],
+    idx: usize,
+    edge: CanvasResizeEdge,
+    nx: f32,
+    ny: f32,
+) {
+    let Some(nr) = rects.get_mut(idx) else {
+        return;
+    };
+    let min_span = 0.08_f32;
+    if edge.left {
+        let right = nr.x + nr.w;
+        let clamped_x = nx.min(right - min_span);
+        nr.x = clamped_x;
+        nr.w = (right - clamped_x).max(min_span);
+    }
+    if edge.right {
+        nr.w = (nx - nr.x).clamp(min_span, 1.0 - nr.x);
+    }
+    if edge.top {
+        let bottom = nr.y + nr.h;
+        let clamped_y = ny.min(bottom - min_span);
+        nr.y = clamped_y;
+        nr.h = (bottom - clamped_y).max(min_span);
+    }
+    if edge.bottom {
+        nr.h = (ny - nr.y).clamp(min_span, 1.0 - nr.y);
+    }
+}
+
+fn hit_test_canvas_edge(r: Rect, pos: Pos2) -> CanvasResizeEdge {
+    let m = 14.0_f32;
+    if !r.expand(m).contains(pos) {
+        return CanvasResizeEdge {
+            left: false,
+            right: false,
+            top: false,
+            bottom: false,
+        };
+    }
+    CanvasResizeEdge {
+        left: (pos.x - r.left()).abs() <= m && pos.y >= r.top() - m && pos.y <= r.bottom() + m,
+        right: (pos.x - r.right()).abs() <= m && pos.y >= r.top() - m && pos.y <= r.bottom() + m,
+        top: (pos.y - r.top()).abs() <= m && pos.x >= r.left() - m && pos.x <= r.right() + m,
+        bottom: (pos.y - r.bottom()).abs() <= m && pos.x >= r.left() - m && pos.x <= r.right() + m,
     }
 }
 
@@ -824,4 +1235,90 @@ fn unique_layout_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("custom-{nanos}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_closest_divider_grabs_vertical_and_horizontal_seams() {
+        // Coding IDE: 62% left vertical split, right side split 58%/42% horizontally
+        let root = SplitNode::split_vertical(
+            0.62,
+            SplitNode::Leaf,
+            SplitNode::split_horizontal(0.58, SplitNode::Leaf, SplitNode::Leaf),
+        );
+        let divs = root.dividers();
+        let outer = Rect::from_min_size(Pos2::ZERO, Vec2::new(2000.0, 1000.0));
+
+        // Near vertical seam at x = 1240 (even 15px off-center!)
+        let v_hit = find_closest_divider(outer, &divs, Pos2::new(1255.0, 300.0));
+        assert_eq!(v_hit, Some(0));
+        assert_eq!(divs[0].axis, SplitAxis::Vertical);
+
+        // Near right-side horizontal seam at y = 580
+        let h_hit = find_closest_divider(outer, &divs, Pos2::new(1600.0, 592.0));
+        assert_eq!(h_hit, Some(1));
+        assert_eq!(divs[1].axis, SplitAxis::Horizontal);
+
+        // Left side at y = 580 has NO horizontal divider
+        let miss = find_closest_divider(outer, &divs, Pos2::new(500.0, 580.0));
+        assert_eq!(miss, None);
+    }
+
+    #[test]
+    fn linked_dividers_resize_2x2_grid_crossbar_together_and_alt_unlinks() {
+        let root = SplitNode::split_vertical(
+            0.5,
+            SplitNode::split_horizontal(0.5, SplitNode::Leaf, SplitNode::Leaf),
+            SplitNode::split_horizontal(0.5, SplitNode::Leaf, SplitNode::Leaf),
+        );
+        let divs = root.dividers();
+        // divs[0] = vertical root, divs[1] = left horizontal, divs[2] = right horizontal
+        let linked = collect_linked_divider_paths(&divs, 1, true);
+        assert_eq!(linked.len(), 2);
+        assert!(linked.contains(&vec![false]));
+        assert!(linked.contains(&vec![true]));
+
+        let unlinked = collect_linked_divider_paths(&divs, 1, false);
+        assert_eq!(unlinked, vec![vec![false]]);
+    }
+
+    #[test]
+    fn linked_canvas_seam_resizes_both_adjacent_zones_together() {
+        let mut rects = vec![
+            NormRect::new(0.0, 0.0, 0.48, 1.0),
+            NormRect::new(0.52, 0.0, 0.48, 1.0),
+        ];
+        let right_edge = CanvasResizeEdge {
+            left: false,
+            right: true,
+            top: false,
+            bottom: false,
+        };
+        let linked = find_linked_canvas_edges(&rects, 0, right_edge);
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].0, 1);
+        assert!(linked[0].1.left);
+
+        apply_canvas_edge_resize(&mut rects, 0, right_edge, 0.65, 0.5);
+        apply_canvas_edge_resize(&mut rects, linked[0].0, linked[0].1, 0.65, 0.5);
+        assert!((rects[0].w - 0.65).abs() < 1e-4);
+        assert!((rects[1].x - 0.65).abs() < 1e-4);
+        assert!((rects[1].w - 0.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn canvas_edge_hit_test_detects_all_edges_and_corners() {
+        let r = Rect::from_min_max(Pos2::new(200.0, 100.0), Pos2::new(800.0, 600.0));
+        let left = hit_test_canvas_edge(r, Pos2::new(204.0, 350.0));
+        assert!(left.left && !left.right && !left.top && !left.bottom);
+
+        let bottom_right = hit_test_canvas_edge(r, Pos2::new(796.0, 598.0));
+        assert!(bottom_right.right && bottom_right.bottom && !bottom_right.left && !bottom_right.top);
+
+        let center = hit_test_canvas_edge(r, Pos2::new(500.0, 350.0));
+        assert!(!center.any());
+    }
 }

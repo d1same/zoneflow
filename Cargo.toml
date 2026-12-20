@@ -1,6 +1,6 @@
 [package]
 name = "zoneflow"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 description = "Ultra-lightweight Windows multi-monitor window zone manager"
 authors = ["ZoneFlow"]
